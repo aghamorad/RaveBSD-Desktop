@@ -92,15 +92,8 @@ enum AppPaths {
         return nil
     }
 
-    /// Resolves the Playwright Chromium directory, preserving Morad's existing browser cache
-    /// when available and falling back cleanly to Application Support.
     static func resolveBrowserPath() -> URL {
-        let c3poBrowser = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("C3PO/RaveBSD/browser", isDirectory: true)
-        if hasChromiumBinary(in: c3poBrowser) {
-            return c3poBrowser
-        }
-        return appSupportRoot.appendingPathComponent("browser", isDirectory: true)
+        appSupportRoot.appendingPathComponent("browser", isDirectory: true)
     }
 
     static func hasChromiumBinary(in dir: URL) -> Bool {
@@ -117,7 +110,6 @@ enum AppPaths {
             try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
         }
         try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dataDir.path)
-
     }
 
     static func bundleIconImage() -> NSImage? {
