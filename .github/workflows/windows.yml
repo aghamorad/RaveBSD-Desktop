@@ -1,18 +1,28 @@
 name: Build and smoke-test Windows
 on:
-  push:
-    branches: [main]
   workflow_dispatch:
+    inputs:
+      draft_tag:
+        description: Existing draft release tag (e.g. v2.2.0)
+        required: true
+        type: string
+      release_commit:
+        description: Exact 40-character source commit built by both platforms
+        required: true
+        type: string
 permissions:
   contents: read
 jobs:
   windows:
+    permissions:
+      contents: write
     runs-on: windows-latest
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
+          ref: ${{ inputs.release_commit }}
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version-file: runtime-node.txt
@@ -22,9 +32,25 @@ jobs:
         run: |
           ./script/package-windows.ps1
           ./script/smoke-windows.ps1
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: RaveBSD-Windows-x64
-          path: Distribution/*-windows-x64.zip
-          if-no-files-found: error
-          compression-level: 0
+      - name: Attach tested Windows ZIP to the existing draft
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DRAFT_TAG: ${{ inputs.draft_tag }}
+          RELEASE_COMMIT: ${{ inputs.release_commit }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:DRAFT_TAG -notmatch '^v\d+\.\d+\.\d+$' -or $env:RELEASE_COMMIT -notmatch '^[a-f0-9]{40}$') {
+            throw 'Expected an exact version tag and source SHA.'
+          }
+          $actual = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or $actual -cne $env:RELEASE_COMMIT) { throw 'Source commit mismatch.' }
+          $raw = gh release view $env:DRAFT_TAG --repo $env:GITHUB_REPOSITORY --json isDraft,targetCommitish
+          if ($LASTEXITCODE -ne 0) { throw 'Release lookup failed.' }
+          $release = $raw | ConvertFrom-Json
+          if (-not $release.isDraft -or $release.targetCommitish -cne $actual) { throw 'Draft target does not match the built source.' }
+          $asset = "Distribution/RaveBSD-$($env:DRAFT_TAG.Substring(1))-windows-x64.zip"
+          if (-not (Test-Path $asset)) { throw 'Release version does not match compiled ZIP.' }
+          Get-FileHash $asset -Algorithm SHA256
+          gh release upload $env:DRAFT_TAG $asset --repo $env:GITHUB_REPOSITORY
+          if ($LASTEXITCODE -ne 0) { throw 'Release upload failed.' }
