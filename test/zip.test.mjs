@@ -12,7 +12,7 @@ fs.writeFileSync(path.join(d, 'src/disc 2/02.mp3'), 'B'.repeat(7));
 const out = fs.createWriteStream(path.join(d, 'book.zip'));
 await zipFolder(path.join(d, 'src'), out, 'book');
 await new Promise(r => out.end(r));
-const got = (await extractZip(path.join(d, 'book.zip'), path.join(d, 'x'))).map(p => path.relative(d, p) + ':' + fs.statSync(p).size);
+const got = (await extractZip(path.join(d, 'book.zip'), path.join(d, 'x'))).map(p => path.relative(d, p).split(path.sep).join('/') + ':' + fs.statSync(p).size);
 assert.deepEqual(got, ['x/book/01.mp3:5000', 'x/book/disc 2/02.mp3:7']);
 // A stored entry named "../evil.mp3": hand-built so the name survives.
 const name = Buffer.from('../evil.mp3'), data = Buffer.from('x');
