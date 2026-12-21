@@ -1,0 +1,11 @@
+RaveBSD for Windows (64-bit Intel/AMD)
+Extract the entire ZIP into a normal folder. Double-click Start RaveBSD.cmd
+to start the local server and open RaveBSD in your default browser. Keep the
+console open while using the app. Press Ctrl+C to stop it.
+
+The ZIP includes Node.js. No administrator rights or system-wide Node install
+are needed. Some sources use optional Chromium, downloaded separately on
+first run. Your shelf and settings live in %LOCALAPPDATA%\RaveBSD\runtime-data.
+To update, quit RaveBSD and extract the next release into a new folder.
+This is a browser-based desktop package, not a native Windows UI or installer.
+Only download books or audio you are entitled to access.
