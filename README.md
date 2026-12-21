@@ -17,6 +17,12 @@ The Mac ZIP is ad hoc signed, not notarized, so Gatekeeper can stop it. The Wind
 
 **Updating:** Quit RaveBSD and replace the Mac app or extract the Windows ZIP into a new folder. Leave the data folder in place. The Mac app links to the public release rather than downloading and executing an update itself. If you used the older private Mac build, update manually once; this release uses the same Mac app identifier and Application Support location.
 
+## Library updates
+
+RaveBSD checks [SLUM](https://open-slum.org/) at startup and every 30 minutes while running. The monitor reports availability for Anna's Archive, Library Genesis, and Z-Library. It can reorder only trusted mirrors already in the app. A service outage does not add new domains or stop the engine: RaveBSD uses recent status for up to two hours and then falls back to the built-in order. Use **Settings → Libraries → Check now** to refresh manually.
+
+New catalog endpoints, search adapter fixes and bundled dependency versions ship in app releases, not as unreviewed background updates. There is no guarantee that all third-party catalogs will be reachable from every network.
+
 ## Build and verify
 
 Install the Node version in `runtime-node.txt`. On macOS, Xcode is required to compile the app.

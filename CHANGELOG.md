@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.2.1 (2026-12-21)
+
+- Read the current monitor labels for all three monitored libraries.
+- Refresh approved mirror status on startup and every 30 minutes. On failure, use recent known statuses for up to two hours, then fall back to the built-in order. The monitor cannot add new destinations.
+- Keep the reviewed engine active on Mac even if an earlier install left an overlay behind, without changing or removing any user data.
+
 ## 2.2.0 (2026-12-21)
 
 - First public desktop release: native universal macOS app and portable Windows x64 launcher.

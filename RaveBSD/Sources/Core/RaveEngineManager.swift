@@ -122,17 +122,7 @@ final class RaveEngineManager: ObservableObject {
     }
 
     private func selectEngineDirectory(preferOverlay: Bool) -> (dir: URL?, origin: EngineOrigin, commit: String) {
-        let fm = FileManager.default
-        if preferOverlay {
-            let overlay = AppPaths.overlayEngineDir
-            let serverJS = overlay.appendingPathComponent("src/server.js")
-            let verifiedStamp = overlay.appendingPathComponent(".ravebsd-verified")
-            if fm.fileExists(atPath: serverJS.path),
-               fm.fileExists(atPath: verifiedStamp.path) {
-                let meta = Self.readOverlayMetadata()
-                return (overlay, .upstreamOverlay, meta?.commit ?? "")
-            }
-        }
+        // Preserve any old overlay on disk, but this release runs only its reviewed engine.
         return (AppPaths.bundledEngineDir, .bundled, AppPaths.bundledEngineCommit())
     }
 

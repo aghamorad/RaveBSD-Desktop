@@ -13,7 +13,7 @@ enum UpdateChecker {
     static let releasesURL = URL(string: "https://github.com/aghamorad/RaveBSD-Desktop/releases/latest")!
 
     static var currentVersion: String {
-        (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "2.2.0"
+        (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "2.2.1"
     }
 
     static func check() async -> AppUpdateInfo {

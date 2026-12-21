@@ -185,12 +185,12 @@ function slumCard() {
     const m = (app.status && app.status.mirrors) || { on: sv().sources.slum, groups: {} };
     const names = { libgen: 'LibGen', annas: "Anna's Archive", zlibrary: 'Z-Library' };
     const state = !m.on ? 'Off. RaveBSD uses its built-in mirror lists and learns from its own searches.'
-        : m.error ? `${esc(m.error)}. Using the built-in lists until it answers.`
+        : m.error ? `${esc(m.error)}. ${Object.keys(m.groups || {}).length ? 'Using recent mirror statuses.' : 'Using the built-in lists.'}`
         : m.at ? `Checked ${ago(m.at)}. Working mirrors are tried first; ones that are down go last.` : 'Checking…';
     return `<div class="card" style="margin-top:14px;display:flex;flex-direction:column;gap:14px;padding:20px 22px">
         <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px 20px">
             <div class="rt" style="flex:1 1 300px;display:flex;flex-direction:column;gap:4px"><b style="font-size:19px;font-weight:800">Pick mirrors with SLUM</b>
-            <span class="desc">The <a class="u" href="https://open-slum.org" target="_blank" rel="noopener noreferrer" style="font-size:inherit">Shadow Library Uptime Monitor</a> watches these sites' mirrors. RaveBSD reads its page every 30 minutes; nothing about your searches is sent. ${state}</span></div>
+            <span class="desc">The <a class="u" href="https://open-slum.org" target="_blank" rel="noopener noreferrer" style="font-size:inherit">Shadow Library Uptime Monitor</a> watches these sites' mirrors. RaveBSD checks approved mirrors at startup and every 30 minutes while running. Nothing about your searches is sent. ${state}</span></div>
             <span style="display:flex;align-items:center;gap:10px">${m.on ? '<button type="button" class="btn outline xs" data-act="slum-check">Check now</button>' : ''}${swk('sources.slum', m.on, 'Pick mirrors with SLUM')}</span></div>
         ${m.on && Object.keys(m.groups || {}).length ? `<div style="display:flex;flex-direction:column;gap:10px">${Object.entries(names).filter(([k]) => (m.groups[k] || []).length).map(([k, n]) => `<div style="display:flex;flex-wrap:wrap;align-items:center;gap:6px 8px"><b style="font-size:14px;min-width:120px">${n}</b>${m.groups[k].slice().sort((a, b) => ({ up: 0, degraded: 1, protected: 2, unknown: 2.5, down: 3 }[a.status] - { up: 0, degraded: 1, protected: 2, unknown: 2.5, down: 3 }[b.status])).map(d => `<span class="chip" style="display:inline-flex;align-items:center;gap:6px;font-size:12px;padding:4px 10px"><i style="width:8px;height:8px;border-radius:50%;background:${MIRROR_COLOURS[d.status]}"></i>${esc(d.host)} · ${MIRROR_TEXT[d.status] || d.status}</span>`).join('')}</div>`).join('')}</div>` : ''}
         </div>`;

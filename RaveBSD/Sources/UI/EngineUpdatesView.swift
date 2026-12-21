@@ -154,19 +154,8 @@ struct EngineUpdatesView: View {
             }
 
             HStack(spacing: 10) {
-                Button {
-                    Haptics.tap()
-                    Task {
-                        let ok = await upstream.syncAndVerify(using: engine)
-                        if ok {
-                            state.banner = "Updated book sources and verified live health."
-                        }
-                    }
-                } label: {
-                    Label(upstream.state.syncing ? "Testing & Updating…" : "Update Book Sources", systemImage: "arrow.down.circle")
-                }
-                .buttonStyle(RaveCapsuleButtonStyle(tint: Theme.mint, prominent: true, foreground: .black))
-                .disabled(upstream.state.syncing)
+                Link("View Desktop Releases", destination: UpdateChecker.releasesURL)
+                    .buttonStyle(RaveCapsuleButtonStyle(tint: Theme.mint, prominent: true, foreground: .black))
 
                 Button {
                     Haptics.tap()
@@ -178,7 +167,7 @@ struct EngineUpdatesView: View {
                 .disabled(upstream.state.checking || upstream.state.syncing)
             }
 
-            Text("Updates are tested in isolation with npm test and a live /health probe first. If anything fails, your working built-in engine stays untouched.")
+            Text("Library mirror status refreshes automatically. Search adapter and engine changes are reviewed and shipped in desktop releases.")
                 .font(.system(size: 11))
                 .foregroundStyle(.tertiary)
         }

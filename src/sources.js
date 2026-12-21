@@ -29,6 +29,7 @@
 
 import { browserGet, browserFetch, browserAvailable, verifyWindowOpen } from './browser.js';
 import { slumOrder } from './slum.js';
+import { ANNAS_MIRRORS, LIBGEN_MIRRORS, ZLIB_DOMAINS } from './mirrors.js';
 
 const CORS = {
     'Access-Control-Allow-Origin':  '*',
@@ -63,8 +64,6 @@ function isHttpUrl(u) {
 // Mirror lists. Domains change often, so these are fixed lists that rankMirrors() reorders by health.
 // Last checked 2026-10-02: every LibGen mirror answered. annas-archive.li is a parked page and the other
 // Anna's mirrors show a bot check (see searchAnnas).
-const LIBGEN_MIRRORS = ['https://libgen.li', 'https://libgen.bz', 'https://libgen.gl', 'https://libgen.la', 'https://libgen.vg'];
-const ANNAS_MIRRORS  = ['https://annas-archive.gl', 'https://annas-archive.pk', 'https://annas-archive.gd'];
 
 // Remembers which hosts have been failing. After 3 failures in a row a host is skipped for 5 minutes.
 // avgMs is a running average of response time, so faster hosts are tried first.
@@ -1362,7 +1361,6 @@ const okR = async (env, source, results) => ok({ source, results });
 // ── Z-Library (your own account, via its app API) ───────────────────────────
 // Domains rotate; the first that answers the login wins. Downloads count against the account's daily
 // limit, so /dl/zlib resolves a book's file link only when the user clicks it, never for every result.
-const ZLIB_DOMAINS = ['https://z-library.sk', 'https://1lib.sk', 'https://z-lib.gd', 'https://z-lib.gl', 'https://libb.la', 'https://zlib.li'];
 const ZLIB_SESSION_MS = 6 * 3600 * 1000;
 let zlibSession = null; // { domain, cookie, at }
 let zlibError = '';
