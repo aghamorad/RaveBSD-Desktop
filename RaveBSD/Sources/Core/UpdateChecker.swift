@@ -31,6 +31,7 @@ enum UpdateChecker {
             let (data, resp) = try await URLSession.shared.data(for: req)
             guard let http = resp as? HTTPURLResponse, http.statusCode == 200,
                   let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                if let fb = await checkViaRedirect(current: current) { return fb }
                 return AppUpdateInfo(updateAvailable: false, currentVersion: current, latestVersion: current,
                                      releaseURL: releasesURL, summary: "Could not check GitHub right now (v\(current)).")
             }
@@ -47,9 +48,31 @@ enum UpdateChecker {
             return AppUpdateInfo(updateAvailable: false, currentVersion: current, latestVersion: current,
                                  releaseURL: html, summary: "You are running the latest version (v\(current)).")
         } catch {
+            if let fb = await checkViaRedirect(current: current) { return fb }
             return AppUpdateInfo(updateAvailable: false, currentVersion: current, latestVersion: current,
                                  releaseURL: releasesURL, summary: "Could not reach GitHub right now (v\(current)).")
         }
+    }
+
+    /// Zero-API-quota fallback when `api.github.com` returns HTTP 403/429.
+    private static func checkViaRedirect(current: String) async -> AppUpdateInfo? {
+        var headReq = URLRequest(url: releasesURL, timeoutInterval: 10)
+        headReq.httpMethod = "HEAD"
+        headReq.setValue("RaveBSD/\(current)", forHTTPHeaderField: "User-Agent")
+        guard let (_, resp) = try? await URLSession.shared.data(for: headReq),
+              let http = resp as? HTTPURLResponse, (200...399).contains(http.statusCode),
+              let finalURL = http.url else { return nil }
+        let comps = finalURL.pathComponents
+        guard let idx = comps.firstIndex(of: "tag"), idx + 1 < comps.count else { return nil }
+        let rawTag = comps[idx + 1]
+        let latest = rawTag.hasPrefix("v") || rawTag.hasPrefix("V") ? String(rawTag.dropFirst()) : rawTag
+        guard !latest.isEmpty else { return nil }
+        if isNewer(latest, than: current) {
+            return AppUpdateInfo(updateAvailable: true, currentVersion: current, latestVersion: latest,
+                                 releaseURL: finalURL, summary: "RaveBSD v\(latest) is ready.")
+        }
+        return AppUpdateInfo(updateAvailable: false, currentVersion: current, latestVersion: current,
+                             releaseURL: finalURL, summary: "You are running the latest version (v\(current)).")
     }
 
     static func isNewer(_ candidate: String, than current: String) -> Bool {
