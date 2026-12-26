@@ -555,7 +555,12 @@ const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, 'http://localhost');
     const p = url.pathname;
     try {
-        if (p === '/health') { res.writeHead(200).end('ok'); return; }
+        if (p === '/health') {
+            const id = process.env.RAVE_DESKTOP_LAUNCH_ID || '';
+            const headers = { 'Cache-Control': 'no-store' };
+            if (/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(id)) headers['X-RaveBSD-Launch-ID'] = id;
+            res.writeHead(200, headers).end('ok'); return;
+        }
         if (crossSite(req)) return fail(res, 'Requests from other sites are not allowed', 403);
 
         const me = auth.who(req);
