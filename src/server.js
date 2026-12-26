@@ -499,6 +499,7 @@ async function sendCover(res, url, me) {
 
 // Sends a shelf item to the device: the file itself, or a zip for an audiobook folder.
 function sendShelfFile(req, res, id, url, me) {
+    if (!['GET','HEAD'].includes(req.method)) { res.writeHead(405, {Allow:'GET, HEAD', ...SECURITY}).end(); return; }
     if (!settings.saving.allow) return fail(res, 'Saving to devices is switched off in the admin panel', 403);
     const item = jobs.getItem(id);
     if (item && !jobs.canSee(me, item)) return fail(res, 'That file is not on the server any more', 404);
@@ -507,11 +508,16 @@ function sendShelfFile(req, res, id, url, me) {
     const base = path.basename(f.path);
     const name = f.isDir ? base + '.zip' : base;
     const disp = `attachment; filename="${name.replace(/[^\x20-\x7e]|"/g, '_')}"; filename*=UTF-8''${encodeURIComponent(name)}`;
-    const done = () => { if (!res.destroyed || res.writableFinished) jobs.markSaved(item, me); };
+    // A metadata-only response, or a request for the final byte alone, is not
+    // proof of a complete transfer. Only a complete successful GET may count.
+    // Even that proves server-side completion, not a durable write on the phone.
+    const done = () => { if (req.method === 'GET' && res.writableFinished) jobs.markSaved(item, me); };
+    const completed = err => { if (!err) done(); };
     if (f.isDir) {
         const members = f.members;
         res.writeHead(200, { 'Content-Type': 'application/zip', 'Content-Length': zipSize(f.path, base, members), 'Content-Disposition': disp, ...SECURITY });
-        zipFolder(f.path, res, base, members).then(() => { res.end(); done(); }, () => res.destroy());
+        if (req.method === 'HEAD') { res.end(); return; }
+        zipFolder(f.path, res, base, members).then(() => { res.once('finish',done); res.end(); }, () => res.destroy());
         return;
     }
     const size = fs.statSync(f.path).size;
@@ -522,11 +528,13 @@ function sendShelfFile(req, res, id, url, me) {
         if (start >= size || start > end) { res.writeHead(416, { 'Content-Range': `bytes */${size}`, ...SECURITY }).end(); return; }
         res.writeHead(206, { 'Content-Type': 'application/octet-stream', 'Content-Length': end - start + 1, 'Content-Range': `bytes ${start}-${end}/${size}`, 'Accept-Ranges': 'bytes', 'Content-Disposition': disp, ...SECURITY });
         // pipeline: a file removed or unreadable mid-send ends this answer, not the server.
-        pipeline(fs.createReadStream(f.path, { start, end }).on('end', () => { if (end === size - 1) done(); }), res, () => {});
+        if (req.method === 'HEAD') { res.end(); return; }
+        pipeline(fs.createReadStream(f.path, { start, end }), res, start === 0 && end === size - 1 ? completed : () => {});
         return;
     }
     res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Length': size, 'Accept-Ranges': 'bytes', 'Content-Disposition': disp, ...SECURITY });
-    pipeline(fs.createReadStream(f.path).on('end', done), res, () => {});
+    if (req.method === 'HEAD') { res.end(); return; }
+    pipeline(fs.createReadStream(f.path), res, completed);
 }
 
 // Without a password, the only thing stopping another website from changing settings or deleting books is

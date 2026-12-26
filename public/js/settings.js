@@ -283,7 +283,7 @@ function saving() {
 function storage() {
     const s = sv().storage;
     return head('storage', 'Storage') + `<div class="card rows">
-        ${row('Remove from the server once saved to a device', 'A day after a book is saved to a phone or computer, the server copy is deleted. Handy on a small disk. Books nobody has saved yet stay put.', swk('storage.removeAfterSaved', s.removeAfterSaved, 'Remove from the server once saved to a device'))}
+        ${row('Remove server copy after a complete transfer', 'A day after a complete server-side transfer, the server copy may be removed. RaveBSD cannot confirm that your device kept the file. Leave this off unless you have checked your saved copies.', swk('storage.removeAfterSaved', s.removeAfterSaved, 'Remove server copy after a complete transfer'))}
         ${row('Warn me when space runs low', 'A banner on the Shelf, and a notification if those are on, once free space drops below this.', `<label style="display:flex;align-items:center;gap:8px;font:500 15px var(--mono);color:var(--text2)"><input type="number" class="input num" data-num="storage.lowSpaceGB" aria-label="Warn below this many GB" value="${s.lowSpaceGB}" min="0" max="100000">GB free</label>`)}
         </div></section>`;
 }
