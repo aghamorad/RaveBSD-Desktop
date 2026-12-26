@@ -2,7 +2,7 @@
 export const DESKTOP_VERSION = '2.2.2';
 export const DESKTOP_REPO = 'https://github.com/aghamorad/RaveBSD-Desktop';
 export const DESKTOP_RELEASES = DESKTOP_REPO + '/releases/latest';
-const stable = v => /^v?\d+(?:\.\d+){2}$/.test(String(v));
+const stable = v => /^v?(?:0|[1-9]\d{0,8})(?:\.(?:0|[1-9]\d{0,8})){2}$/.test(String(v));
 const version = v => String(v).replace(/^v/, '');
 const parts = v => version(v).split('.').map(Number);
 function newer(a,b) { const aa=parts(a), bb=parts(b); for(let i=0;i<3;i++) if(aa[i]!==bb[i]) return aa[i]>bb[i]; return false; }
@@ -19,7 +19,7 @@ export function evaluateDesktopRelease(release, platform, arch, current = DESKTO
     if(assets.length!==1) return unavailable();
     const a=assets[0], exact=DESKTOP_REPO+'/releases/download/'+tag+'/'+name;
     if(a.state!=='uploaded'||a.browser_download_url!==exact||!/^sha256:[0-9a-f]{64}$/i.test(a.digest||'')) return unavailable();
-    return {current,latest,newer:newer(latest,current),url,sha256:a.digest.slice(7).toLowerCase(),asset:name};
+    return {current,latest,newer:newer(latest,current),relation:newer(latest,current)?'newer':newer(current,latest)?'ahead':'equal',url,sha256:a.digest.slice(7).toLowerCase(),asset:name};
 }
 export async function desktopUpdate(fetcher=fetch, platform=process.platform, arch=process.arch) {
     try {

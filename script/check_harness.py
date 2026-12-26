@@ -71,7 +71,6 @@ def main() -> int:
     check("refusing unsandboxed launch" in browser_js, "src/browser.js refuses unsandboxed fallback")
     check("version" in pkg, f"engine package.json valid (v{pkg.get('version')})")
 
-    import plistlib, re
     app_version = plistlib.loads((ROOT / "RaveBSD/Info.plist").read_bytes())["CFBundleShortVersionString"]
     desktop_src = (ROOT / "src/desktop-release.js").read_text(encoding="utf-8")
     check(f"DESKTOP_VERSION = '{app_version}'" in desktop_src, "Desktop reported version matches bundle metadata")
