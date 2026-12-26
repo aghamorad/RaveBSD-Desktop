@@ -4,6 +4,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
+import { Readable, Transform } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 
 const u16 = n => { const b = Buffer.alloc(2); b.writeUInt16LE(n); return b; };
 const u32 = n => { const b = Buffer.alloc(4); b.writeUInt32LE(n >>> 0); return b; };
@@ -68,40 +70,73 @@ export function zipSize(dir, prefix, files = listFiles(dir)) {
 // maxBytes caps what it may write in total (a small zip can unpack to something huge).
 export async function extractZip(file, dest, maxBytes = Infinity) {
     const fd = await fs.promises.open(file, 'r');
+    const out = [];
+    const damaged = () => new Error('This zip looks damaged');
+    const exact = async (buf, pos) => {
+        let n = 0;
+        while (n < buf.length) {
+            const r = await fd.read(buf, n, buf.length - n, pos + n);
+            if (!r.bytesRead) throw damaged();
+            n += r.bytesRead;
+        }
+    };
     try {
         const { size } = await fd.stat();
-        const tailLen = Math.min(size, 65557);
-        const tail = Buffer.alloc(tailLen);
-        await fd.read(tail, 0, tailLen, size - tailLen);
-        const eocd = tail.lastIndexOf(Buffer.from([0x50, 0x4b, 0x05, 0x06]));
-        if (eocd < 0) throw new Error('Not a zip file');
+        const tail = Buffer.alloc(Math.min(size, 65557));
+        await exact(tail, size - tail.length);
+        let eocd = tail.length - 22;
+        for (; eocd >= 0; eocd--) {
+            if (tail.readUInt32LE(eocd) === 0x06054b50 && eocd + 22 + tail.readUInt16LE(eocd+20) === tail.length) break;
+        }
+        if (eocd < 0) throw damaged();
         const count = tail.readUInt16LE(eocd + 10), cdLen = tail.readUInt32LE(eocd + 12), cdOff = tail.readUInt32LE(eocd + 16);
-        if (cdLen > 64e6 || cdOff + cdLen > size) throw new Error('This zip looks damaged');
+        if (tail.readUInt16LE(eocd+4) || tail.readUInt16LE(eocd+6) || tail.readUInt16LE(eocd+8)!==count) throw new Error('Unsupported multi-disk zip');
+        if (count > 16000 || cdLen > 16e6) throw new Error('Zip has too many entries or too much metadata');
+        if (cdOff + cdLen > size - tail.length + eocd) throw damaged();
+        const cd = Buffer.alloc(cdLen); await exact(cd, cdOff);
+        const entries = [];
+        let p = 0, declared = 0;
+        for (let n = 0; n < count; n++) {
+            if (p + 46 > cdLen || cd.readUInt32LE(p) !== 0x02014b50) throw damaged();
+            const flags = cd.readUInt16LE(p+8), method = cd.readUInt16LE(p+10), crc = cd.readUInt32LE(p+16);
+            const csize = cd.readUInt32LE(p+20), usize = cd.readUInt32LE(p+24), local = cd.readUInt32LE(p+42);
+            const nameLen = cd.readUInt16LE(p+28), extra = cd.readUInt16LE(p+30), comment = cd.readUInt16LE(p+32);
+            const end = p+46+nameLen+extra+comment;
+            if (end > cdLen || !nameLen || nameLen > 2048) throw damaged();
+            const name = cd.toString('utf8',p+46,p+46+nameLen); p=end;
+            const target = path.resolve(dest,name);
+            if (name.endsWith('/') || !target.startsWith(path.resolve(dest)+path.sep)) continue;
+            if ((flags & 1) || (method !== 0 && method !== 8)) throw new Error('Unsupported encrypted or compressed zip entry');
+            if (method === 0 && csize !== usize) throw damaged();
+            if ((declared += usize) > maxBytes) throw new Error('The zip unpacks to more than there is room for');
+            entries.push({name,target,flags,method,crc,csize,usize,local});
+        }
         let written = 0;
-        const cd = Buffer.alloc(cdLen);
-        await fd.read(cd, 0, cdLen, cdOff);
-        const out = [];
-        for (let p = 0, n = 0; n < count && cd.readUInt32LE(p) === 0x02014b50; n++) {
-            const method = cd.readUInt16LE(p + 10), csize = cd.readUInt32LE(p + 20);
-            const nameLen = cd.readUInt16LE(p + 28), extraLen = cd.readUInt16LE(p + 30), commentLen = cd.readUInt16LE(p + 32), local = cd.readUInt32LE(p + 42);
-            const name = cd.toString('utf8', p + 46, p + 46 + nameLen);
-            p += 46 + nameLen + extraLen + commentLen;
-            const target = path.resolve(dest, name);
-            if (name.endsWith('/') || !target.startsWith(path.resolve(dest) + path.sep) || (method !== 0 && method !== 8)) continue;
-            const head = Buffer.alloc(30);
-            await fd.read(head, 0, 30, local);
-            const start = local + 30 + head.readUInt16LE(26) + head.readUInt16LE(28);
-            await fs.promises.mkdir(path.dirname(target), { recursive: true });
-            const src = fs.createReadStream(null, { fd: fd.fd, autoClose: false, start, end: start + csize - 1 });
-            await new Promise((ok, no) => {
-                const w = fs.createWriteStream(target).on('finish', ok).on('error', no);
-                const body = method === 8 ? src.pipe(zlib.createInflateRaw()).on('error', no) : src;
-                body.on('data', c => { written += c.length; if (written > maxBytes) { body.destroy(); w.destroy(); no(new Error('The zip unpacks to more than there is room for')); } });
-                body.pipe(w);
-                src.on('error', no);
-            });
-            out.push(target);
+        for (const e of entries) {
+            const head = Buffer.alloc(30); await exact(head,e.local);
+            if (head.readUInt32LE(0)!==0x04034b50 || head.readUInt16LE(8)!==e.method) throw damaged();
+            const start = e.local + 30 + head.readUInt16LE(26) + head.readUInt16LE(28);
+            if (start + e.csize > cdOff) throw damaged();
+            await fs.promises.mkdir(path.dirname(e.target),{recursive:true});
+            const parent = await fs.promises.realpath(path.dirname(e.target));
+            const anchor = await fs.promises.realpath(dest);
+            if (parent!==anchor && !parent.startsWith(anchor+path.sep)) throw damaged();
+            const fileOut = await fs.promises.open(e.target,'wx',0o600);
+            out.push(e.target);
+            let crc=0, len=0;
+            const verify = new Transform({ transform(chunk, enc, cb) {
+                len += chunk.length; written += chunk.length;
+                if (len>e.usize) return cb(damaged());
+                if (written>maxBytes) return cb(new Error('The zip unpacks to more than there is room for'));
+                crc=zlib.crc32(chunk,crc); cb(null,chunk);
+            } });
+            const src = e.csize ? fs.createReadStream(file,{start,end:start+e.csize-1}) : Readable.from([]);
+            await pipeline(src,...(e.method===8?[zlib.createInflateRaw()]:[]),verify,fileOut.createWriteStream());
+            if (len!==e.usize || crc!==e.crc) throw damaged();
         }
         return out;
+    } catch (e) {
+        for (const f of out) await fs.promises.unlink(f).catch(() => {});
+        throw e;
     } finally { await fd.close(); }
 }
