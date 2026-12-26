@@ -11,6 +11,7 @@
 // With a password on, everything except /health, the session routes and the page files needs a session
 // cookie; /api/v1/search takes an X-API-Key instead.
 // Environment: PORT (8080), DATA_DIR (./data), BOOKS_DIR, AUDIOBOOKS_DIR, API_KEY, USER_AGENT_MODE, ZLIB_*, MOBILISM_*.
+import { DESKTOP_VERSION, desktopUpdate } from './desktop-release.js';
 import http from 'node:http';
 import zlib from 'node:zlib';
 import net from 'node:net';
@@ -111,13 +112,13 @@ async function libraryStatus() {
 // Non-admins get what their page needs and nothing about the server's libraries, folders or network.
 async function status(me) {
     if (me && me.role !== 'admin') return {
-        version: VERSION, mode: accessMode(), active: jobs.activeCount(me), attention: 0, needs: [], lowSpace: false,
+        version: DESKTOP_VERSION, engineVersion: VERSION, mode: accessMode(), active: jobs.activeCount(me), attention: 0, needs: [], lowSpace: false,
         vpn: { enabled: settings.vpn.enabled, blocking: vpnBlocks() }, passwordOn: auth.passwordOn(), mirrors: slumSummary(),
     };
     const libs = await libraryStatus();
     const needs = libs.list.filter(l => l.state === 'needsHuman' || l.state === 'error');
     return {
-        version: VERSION + (BUILD ? ' (' + BUILD + ')' : ''), mode: accessMode(),
+        version: DESKTOP_VERSION, engineVersion: VERSION + (BUILD ? ' (' + BUILD + ')' : ''), mode: accessMode(),
         active: jobs.activeCount(me),
         attention: needs.length + (settings.vpn.enabled && settings.vpn.tellOnDrop && vpn.up === false ? 1 : 0),
         needs: needs.map(l => ({ id: l.id, name: l.name, state: l.state })),
@@ -426,18 +427,7 @@ async function api(req, res, url, me) {
         return send(res, 200, { ok: true });
     }
 
-    if (p === '/api/update') {
-        const num = (a, b) => a.localeCompare(b, undefined, { numeric: true });
-        try {
-            const gh = async p => { const r = await fetch('https://api.github.com/repos/IdleEndeavor/RaveBSD/' + p, { headers: { Accept: 'application/vnd.github+json' }, signal: AbortSignal.timeout(8000) }); return r.ok ? r.json() : null; };
-            // No releases yet (404): the highest version tag says it instead.
-            let tag = String(((await gh('releases/latest')) || {}).tag_name || '');
-            if (!tag) tag = ((await gh('tags')) || []).map(t => String(t.name || '')).filter(n => /^v?\d+(\.\d+)*$/.test(n)).sort((a, b) => num(b.replace(/^v/, ''), a.replace(/^v/, '')))[0] || '';
-            const latest = tag.replace(/^v/, '');
-            if (!latest) return send(res, 200, { current: VERSION, error: 'Could not tell which version is the latest' });
-            return send(res, 200, { current: VERSION, latest, newer: latest !== VERSION && num(latest, VERSION) > 0 });
-        } catch (e) { return send(res, 200, { current: VERSION, error: 'Could not reach GitHub' }); }
-    }
+    if (p === '/api/update') return send(res, 200, await desktopUpdate());
     if (p === '/api/connection') {
         const t0 = Date.now();
         try { await fetch('https://www.gutenberg.org/robots.txt', { method: 'HEAD', signal: AbortSignal.timeout(6000) }); return send(res, 200, { online: true, ms: Date.now() - t0 }); }

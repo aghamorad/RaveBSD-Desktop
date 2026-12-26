@@ -32,6 +32,7 @@ public/sw.js
 src/auth.js
 src/browser.js
 src/config.js
+src/desktop-release.js
 src/jobs.js
 src/mirrors.js
 src/netguard.js

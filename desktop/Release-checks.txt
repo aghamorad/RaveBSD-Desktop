@@ -20,3 +20,10 @@ Run the extracted Mac release on the intended machines and test a manual
 rollback with a new test account and a disposable shelf. Record hashes. Do not
 treat the synthetic listener or Linux/macOS Node tests as Windows, Finder,
 Gatekeeper, signer, or physical Intel evidence.
+
+Private offline Mac QA may explicitly set RAVE_QA_OFFLINE_NODE_DIR to the
+verified prior 2.2.1 binary cache and npm_config_offline=true. This validates
+each binary and the Node notice against the version-specific SHA-256 list;
+normal release builds still fetch the pinned official Node archives. Do not
+reuse these digests for a different version. The browser reports the Desktop
+version separately from upstream engine and checks the same official release.

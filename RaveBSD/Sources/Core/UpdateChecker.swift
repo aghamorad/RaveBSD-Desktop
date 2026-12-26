@@ -14,7 +14,7 @@ enum UpdateChecker {
     private static let api = URL(string: "https://api.github.com/repos/aghamorad/RaveBSD-Desktop/releases/latest")!
 
     static var currentVersion: String {
-        (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "2.2.1"
+        (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "2.2.2"
     }
 
     private struct Release: Decodable {

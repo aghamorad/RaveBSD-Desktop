@@ -55,6 +55,7 @@ build_slice() {
   "$SWIFTC" \
     -parse-as-library \
     -warnings-as-errors \
+  -file-prefix-map "$ROOT_DIR=/src/RaveBSD" \
     -O \
     -sdk "$SDK" \
     -target "${arch}-apple-macosx${MIN_MACOS}" \

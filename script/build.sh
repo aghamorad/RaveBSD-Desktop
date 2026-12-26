@@ -25,6 +25,7 @@ SOURCES=(
 "$SWIFTC" \
   -parse-as-library \
   -warnings-as-errors \
+  -file-prefix-map "$ROOT_DIR=/src/RaveBSD" \
   -O \
   -sdk "$SDK" \
   -target "arm64-apple-macosx13.0" \

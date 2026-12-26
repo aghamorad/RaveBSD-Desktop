@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.2.2 (private QA candidate, 2026-12-26)
+- Preserve reviewed shelf files and complete audio chapters; verify archives before extraction.
+- Correct stale page updates, visible error states, zero-space reporting and incomplete search status.
+- Bind startup readiness and releases to the actual desktop package; no automatic executable installation.
+- Target-device acceptance and release gates remain pending.
+
 ## 2.2.1 (2026-12-21)
 
 - Read the current monitor labels for all three monitored libraries.
