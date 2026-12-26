@@ -61,8 +61,13 @@ export async function api(path, { method, body, raw } = {}) {
     });
     if (res.status === 401 && !path.startsWith('/api/login')) { location.reload(); throw new Error('Sign in first'); }
     if (raw) return res;
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.error || 'Something went wrong (' + res.status + ')');
+    let data;
+    try { data = await res.json(); }
+    catch {
+        if (!res.ok) throw new Error('Something went wrong (' + res.status + ')');
+        throw new Error('The server returned an invalid response. Try again.');
+    }
+    if (!res.ok) throw new Error(data?.error || 'Something went wrong (' + res.status + ')');
     return data;
 }
 
@@ -318,7 +323,7 @@ export function showMenu(btn, items) {
     el.className = 'menu';
     el.setAttribute('role', 'menu');
     el.innerHTML = items.map((it, i) => `<button type="button" role="menuitem" data-i="${i}" class="${it.danger ? 'danger' : ''}">${esc(it.label)}</button>`).join('');
-    el.addEventListener('click', e => { const b = e.target.closest('[data-i]'); if (!b) return; closeMenu(); items[+b.dataset.i].run(); });
+    el.addEventListener('click', e => { const b = e.target.closest('[data-i]'); if (!b) return; closeMenu(); Promise.resolve().then(() => items[+b.dataset.i].run()).catch(err => toast(err.message || 'Action failed. Try again.')); });
     el.addEventListener('keydown', e => {
         const all = $$('[role="menuitem"]', el), i = all.indexOf(document.activeElement);
         if (e.key === 'ArrowDown') { e.preventDefault(); all[(i + 1) % all.length].focus(); }

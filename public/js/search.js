@@ -33,7 +33,7 @@ const S = {
     f: { fmt: 'all', link: 'any', len: 'any', narrator: '', sort: 'best' }, sel: '', page: 0,
     resolved: 0, toResolve: 0, dl: {},
 };
-let root = null, onBus = [];
+let root = null, onBus = [], searchController = null;
 
 // ── Mount ────────────────────────────────────────────────────────────────────
 export async function mount(el, { path, state }) {
@@ -52,7 +52,7 @@ export async function mount(el, { path, state }) {
     root.addEventListener('pointerdown', onPointerDown);
     root.addEventListener('pointerup', onPointerUp);
     // Starting over: Discover (or the logo) pressed while Discover was already showing.
-    if (state && state.reset) { Object.assign(S, { q: '', adv: null, results: [], sources: [], answered: [], searching: false, error: '' }); S.seq++; app.lastResults = null; drawNav(); }
+    if (state && state.reset) { searchController?.abort(); Object.assign(S, { q: '', adv: null, results: [], sources: [], answered: [], searching: false, error: '' }); S.seq++; app.lastResults = null; drawNav(); }
     if (path === '/results') {
         // A shared or reloaded results link: run the search it names unless it is the one already showing.
         const want = fromUrl();
@@ -213,6 +213,8 @@ function searchAgain(q, adv) {
 // shows the progress in its heading and fills in as libraries answer.
 async function startSearch(q, adv, fromDiscover) {
     const seq = ++S.seq;
+    searchController?.abort();
+    const controller = new AbortController(); searchController = controller;
     Object.assign(S, { q, adv, results: [], patches: {}, sources: [], answered: [], status: {}, searching: true, finished: false, error: '', sel: '', picked: '', page: 0, listN: 0, resolved: 0, toResolve: 0 });
     resolveQueue.length = 0;
     resetFilters();
@@ -221,21 +223,36 @@ async function startSearch(q, adv, fromDiscover) {
     app.lastResults = resultsUrl();
     if (!fromDiscover) { S.settleOnce = true; history.replaceState({ keepScroll: true }, '', app.lastResults); drawNav(); renderResults(); }
     try {
-        const res = await fetch(searchUrl(q, S.mode, adv), { credentials: 'same-origin' });
+        const res = await fetch(searchUrl(q, S.mode, adv), { credentials: 'same-origin', signal: controller.signal });
+        if (seq !== S.seq) return;
         if (res.status === 401) { location.reload(); return; }
         if (!res.ok) { const j = await res.json().catch(() => ({})); throw new Error(j.error || 'The search failed'); }
         const ct = res.headers.get('content-type') || '';
         if (ct.includes('ndjson')) {
             const reader = res.body.getReader(), dec = new TextDecoder();
-            let buf = '';
-            for (;;) {
-                const { value, done } = await reader.read();
-                if (done) break;
-                buf += dec.decode(value, { stream: true });
-                let i;
-                while ((i = buf.indexOf('\n')) >= 0) { const line = buf.slice(0, i); buf = buf.slice(i + 1); if (line.trim() && seq === S.seq) onEvent(JSON.parse(line), flow); }
-                if (seq !== S.seq) { reader.cancel(); return; }
-            }
+            let buf = '', finalSeen = false;
+            const MAX_LINE = 16 * 1024 * 1024;
+            const consume = line => {
+                if (!line.trim() || seq !== S.seq) return;
+                if (line.length > MAX_LINE) throw new Error('Search result was too large');
+                const ev = JSON.parse(line);
+                if (ev.final) finalSeen = true;
+                onEvent(ev, flow);
+            };
+            try {
+                for (;;) {
+                    const { value, done } = await reader.read();
+                    if (seq !== S.seq) return;
+                    if (done) break;
+                    buf += dec.decode(value, { stream: true });
+                    let i;
+                    while ((i = buf.indexOf('\n')) >= 0) { const line = buf.slice(0, i); buf = buf.slice(i + 1); consume(line); }
+                    if (buf.length > MAX_LINE) throw new Error('Search result was too large');
+                }
+                buf += dec.decode();
+                consume(buf);
+                if (!finalSeen && !S.error) S.error = 'Search incomplete: the connection ended before all results arrived.';
+            } finally { await reader.cancel().catch(() => {}); reader.releaseLock(); }
         } else {
             // A repeat search answered from memory: everything at once.
             const j = await res.json();
@@ -249,6 +266,7 @@ async function startSearch(q, adv, fromDiscover) {
         S.error = e.message || 'The search failed';
     }
     if (seq !== S.seq) return;
+    if (searchController === controller) searchController = null;
     S.searching = false; S.finished = true;
     if (flow) flow.allIn(); else { refreshResults(); preloadCovers(S.results.slice(0, 80).filter(r => r.coverUrl)); }
 }
@@ -270,7 +288,7 @@ function setResults(list) {
     S.results = (list || []).map(r => Object.assign(r, S.patches[r.id] || {}));
     // Until a book is picked by hand, the selection follows the best match as results stream in.
     if (S.sel !== S.picked || !S.results.some(r => r.id === S.sel)) S.sel = '';
-    for (const r of S.results) if (r.linkType === 'pending' && !S.patches[r.id] && !resolveQueue.includes(r.id) && !resolving.has(r.id)) { resolveQueue.push(r.id); S.toResolve++; }
+    for (const r of S.results) if (r.linkType === 'pending' && !S.patches[r.id] && !resolveQueue.includes(r.id) && !resolving.has(S.seq + ':' + r.id)) { resolveQueue.push(r.id); S.toResolve++; }
     pumpResolve();
 }
 
@@ -278,8 +296,8 @@ function setResults(list) {
 const resolveQueue = [], resolving = new Set();
 function pumpResolve() {
     while (resolving.size < 4 && resolveQueue.length) {
-        const id = resolveQueue.shift(), seq = S.seq;
-        resolving.add(id);
+        const id = resolveQueue.shift(), seq = S.seq, key = seq + ':' + id;
+        resolving.add(key);
         api('/resolve?id=' + encodeURIComponent(id)).then(r => {
             if (seq !== S.seq) return;
             const patch = { linkType: r.linkType || (r.directUrl ? 'direct' : r.magnet ? 'magnet' : 'page'), fileAs: r.fileAs, onShelf: r.onShelf, format: r.format || undefined, filesize: r.filesize || undefined, magnet: r.magnet || undefined, infoHash: r.infoHash || undefined, length: r.length || undefined, bitrate: r.bitrate || undefined,
@@ -293,7 +311,7 @@ function pumpResolve() {
             S.patches[id] = { linkType: 'page' };
             const res = S.results.find(x => x.id === id); if (res) res.linkType = 'page';
         }).finally(() => {
-            resolving.delete(id);
+            resolving.delete(key);
             // A slot freed by an older search goes to the current one's queue, which may be waiting for it.
             if (seq === S.seq) { S.resolved++; if (location.pathname === '/results') refreshSoon(); }
             pumpResolve();
@@ -541,7 +559,7 @@ function renderResults({ hidden = false } = {}) {
         <main class="page rpage">
         ${resultsBar(phone)}
         ${drawn.hd}
-        ${S.error && !S.results.length ? `<div class="banner coral"><span class="grow">${esc(S.error)}</span></div>` : ''}
+        <div id="search-error" role="status">${S.error ? `<div class="banner coral"><span class="grow">${esc(S.error)}</span></div>` : ''}</div>
         ${phone ? '' : drawn.nb || NO_NEEDS}
         ${drawn.fl}
         ${phone ? drawn.nb || NO_NEEDS : ''}
@@ -568,6 +586,8 @@ function refreshResults() {
     if (!page || location.pathname !== '/results') return;
     const list = filtered(), r = current(list), phone = isPhone();
     const next = { hd: heading(list), fl: filters(phone), nb: needsBanner(), bd: body(list, r, view(), phone) };
+    const errorEl = $('#search-error',page);
+    if (errorEl) { const msg = S.error ? `<div class="banner coral"><span class="grow">${esc(S.error)}</span></div>` : ''; if (errorEl.innerHTML !== msg) errorEl.innerHTML = msg; }
     const ae = document.activeElement;
     if (next.hd !== drawn.hd) { const h = $('.rhead-wrap', page); if (h) h.outerHTML = next.hd; if (ae && ae.id === 'rhead') $('#rhead', page).focus({ preventScroll: true }); }
     if (next.fl !== drawn.fl) {
@@ -620,9 +640,10 @@ function heading(list) {
     if (S.toResolve && pending > 0) parts.push(`finding direct links ${S.resolved}/${S.toResolve}`);
     // Libraries that ran out of time or failed are named, so a thin result list has an explanation.
     const missed = Object.entries(S.status).filter(([, st]) => st === 'timeout' || st === 'error').map(([k]) => LIBS[k] || k);
+    if (S.error && !S.searching) parts.push('Search incomplete');
     if (missed.length && !S.searching) parts.push(`${missed.join(', ')} did not answer in time`);
     const progress = total ? (answered / total) * (S.toResolve ? 0.5 + 0.5 * S.resolved / S.toResolve : 1) : 0;
-    const busy = (total && answered < total) || pending > 0 || S.searching;
+    const busy = pending > 0 || S.searching;
     if (n && list.length < n) parts.push(`${list.length} shown`);
     return `<div class="rhead-wrap"><h1 class="rhead" id="rhead" tabindex="-1">${title}</h1>
         ${parts.filter(Boolean).length ? `<span class="rmeta">${parts.filter(Boolean).join(' · ')}</span>` : ''}
@@ -656,7 +677,7 @@ function filters(phone) {
 function body(list, r, v, phone) {
     if (!S.results.length) {
         if (S.searching) return `<div class="empty"><b>Asking the libraries…</b><span>Results show up here as they answer.</span></div>`;
-        return `<div class="empty"><b>Nothing found${S.error ? '' : ' in the libraries'}</b><span>${S.error ? esc(S.error) : 'Try other words, or one of the sites below.'}</span></div>`;
+        return `<div class="empty"><b>${S.error ? 'Search incomplete' : 'Nothing found in the libraries'}</b><span>${S.error ? esc(S.error) : 'Try other words, or one of the sites below.'}</span></div>`;
     }
     if (!list.length) return `<div class="empty"><b>Nothing matches these filters</b><span>${S.results.length} result${S.results.length === 1 ? '' : 's'} are hidden by the filters above.</span><button type="button" class="btn outline sm" data-act="clear-filters">Show everything</button></div>`;
     if (v === 'list') return listView(list, phone);

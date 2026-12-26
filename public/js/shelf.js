@@ -4,10 +4,12 @@ import { $, $$, esc, api, icon, size, when, plural, toast, copy, saveToDevice, s
 import { app, bus, go, isAdmin, drawNav } from './app.js';
 import { applyTemplate, singleFileAudiobook } from './rename.js';
 
+let shelfGeneration = 0, statsGeneration = 0, pageGeneration = 0;
 let root, data = null, lowDrawn = false, picked = new Set(), selecting = false, qb = null, statsPeriod = 'all', onBus = [];
 
 export async function mount(el, { path }) {
-    root = el;
+    root = el; data = null; qb = null; lowDrawn = false;
+    const page = ++pageGeneration;
     const listen = (t, fn) => { bus.addEventListener(t, fn); onBus.push([t, fn]); };
     root.addEventListener('click', onClick);
     if (path === '/shelf/stats') { if (isAdmin()) return renderStats(); history.replaceState(null, '', '/shelf'); drawNav('/shelf'); }
@@ -21,9 +23,10 @@ export async function mount(el, { path }) {
         <section aria-label="On the shelf" class="sset" id="items"></section>
         <div class="shelf-grid"><section class="dlcol" aria-label="Downloading to the server" id="jobs"></section>${isAdmin() ? '<aside class="side" aria-label="Server setup at a glance" id="side"></aside>' : ''}</div>`);
     await load();
-    if (isAdmin() && app.settings.qbit.enabled) api('/api/qbit/test', { body: {} }).then(r => { qb = r; drawSide(); }).catch(() => { qb = { ok: false }; drawSide(); });
+    if (page !== pageGeneration) return;
+    if (isAdmin() && app.settings.qbit.enabled) api('/api/qbit/test', { body: {} }).then(r => { if (page === pageGeneration) { qb = r; drawSide(); } }).catch(() => { if (page === pageGeneration) { qb = { ok: false }; drawSide(); } });
 }
-export function unmount() { for (const [t, fn] of onBus) bus.removeEventListener(t, fn); onBus = []; selecting = false; picked.clear(); closeMenu(); }
+export function unmount() { ++pageGeneration; ++shelfGeneration; ++statsGeneration; data = null; for (const [t, fn] of onBus) bus.removeEventListener(t, fn); onBus = []; selecting = false; picked.clear(); closeMenu(); }
 export function relayout() { if (data) drawAll(); }
 
 // Admins delete anything; family users what they added; visitors let go of their own copy (shared books stay
@@ -43,11 +46,30 @@ function frame(tab, inner) {
 }
 
 async function load() {
-    try { data = await api('/api/shelf'); } catch (e) { return; }
-    drawAll();
+    const generation = ++shelfGeneration, page = pageGeneration;
+    try {
+        const next = await api('/api/shelf');
+        if (generation !== shelfGeneration || page !== pageGeneration) return;
+        if (!Array.isArray(next.items) || !Array.isArray(next.jobs)) throw new Error('Invalid shelf response');
+        data = next;
+        const live = new Set(data.items.map(i => i.id));
+        picked = new Set([...picked].filter(id => live.has(id)));
+        drawAll();
+    } catch (e) {
+        if (generation !== shelfGeneration || page !== pageGeneration) return;
+        data = null; picked.clear(); selecting = false;
+        const items = $('#items', root); if (!items) return;
+        for (const id of ['#banners','#jobs','#side']) { const el = $(id,root); if (el) el.textContent = ''; }
+        items.innerHTML = `<div class="empty" role="alert"><b>Could not load the shelf</b><span>${esc(e.message || "Server unavailable")}</span><button type="button" class="btn outline" data-act="reload">Try again</button></div>`;
+    }
 }
 function drawAll() { drawBanners(); drawJobs(); drawSide(); drawItems(); }
 
+function freeSpace(space) {
+    const values = [space?.ebook?.free, space?.audiobook?.free].filter(v => typeof v === 'number' && Number.isFinite(v) && v >= 0);
+    return values.length ? Math.min(...values) : null;
+}
+const freeLabel = value => value === 0 ? '0 B' : value === null ? 'unavailable' : size(value);
 function drawBanners() {
     const el = $('#banners'); if (!el || !data) return;
     const s = app.settings, st = app.status || {};
@@ -55,8 +77,8 @@ function drawBanners() {
     let out = '';
     if (st.vpn && st.vpn.enabled && s.vpn.tellOnDrop && st.vpn.up === false) out += `<div class="banner coral" role="alert"><span class="grow">The VPN tunnel is down${st.vpn.blocking ? ', so searching and downloading are paused until it is back' : ''}. <span style="font-weight:500;color:var(--text2)">${esc(st.vpn.error || '')}</span></span><a class="btn outline sm" href="/admin#vpn">VPN settings</a></div>`;
     if (st.lowSpace && data.space) {
-        const free = Math.min(data.space.ebook.free || Infinity, data.space.audiobook.free || Infinity);
-        out += `<div class="banner coral"><span class="grow">Space is running low: ${size(free)} free. <span style="font-weight:500;color:var(--text2)">Delete books you have saved elsewhere, or raise the limit in the admin panel.</span></span><a class="btn outline sm" href="/admin#storage">Storage settings</a></div>`;
+        const free = freeSpace(data.space);
+        out += `<div class="banner coral"><span class="grow">Space is running low: ${freeLabel(free)}${free === null ? "" : " free"}. <span style="font-weight:500;color:var(--text2)">Delete books you have saved elsewhere, or raise the limit in the admin panel.</span></span><a class="btn outline sm" href="/admin#storage">Storage settings</a></div>`;
     }
     if (data.mine) {
         const m = data.mine, pct = Math.min(100, Math.round(m.used / m.quota * 100));
@@ -140,11 +162,11 @@ function drawSide() {
             <b class="big">${!qb ? 'Checking…' : qb.ok ? 'Connected and ready' : 'Could not reach it'}</b>
             <span class="mono">${priv(esc(host))}<br>category ${esc(s.qbit.category)}<br>${priv(esc(s.qbit.mapFrom) + ' ⇄ ' + esc(s.qbit.mapTo))}</span>
             ${vpn}<a class="btn outline-ink xs" href="/admin#qbittorrent" style="align-self:flex-start">Edit</a></div>`;
-    const free = Math.min(data.space.ebook.free || Infinity, data.space.audiobook.free || Infinity);
+    const free = freeSpace(data.space);
     patchHtml(el, qcard + `<div class="card sidecard"><b>Filed on the server as</b>
         <span class="tpl" style="color:#5EEAB4">${priv(esc(s.shelves.ebookDir.replace(/\/+$/, '')))}/${esc(s.shelves.ebookTemplate)}</span>
         <span class="tpl" style="color:#FF9FE8">${priv(esc(s.shelves.audioDir.replace(/\/+$/, '')))}/${esc(s.shelves.audioTemplate.split('/').slice(0, -1).join('/') + '/')}</span>
-        <span style="font-size:13px;color:var(--text2)">${free < Infinity ? size(free) + ' free' : ''}</span>
+        <span style="font-size:13px;color:var(--text2)">${free !== null ? freeLabel(free) + ' free' : 'Free space unavailable'}</span>
         <a href="/admin#shelves" class="u" style="color:var(--paper)">Change naming</a></div>`);
 }
 
@@ -198,6 +220,8 @@ const onClick = e => click(e).catch(err => toast(err.message));
 async function click(e) {
     const t = e.target.closest('[data-act]'); if (!t || !root.contains(t)) return;
     const id = t.dataset.id, item = data && data.items.find(i => i.id === id), job = data && data.jobs.find(j => j.id === id);
+    if (t.dataset.act === 'reload') return load();
+    if (!data && t.dataset.act !== 'period') return;
     switch (t.dataset.act) {
         case 'cancel': {
             if (job && !(await confirmBox('Cancel this download?', `“${job.title}” stops downloading and any partial file is removed.`, 'Cancel download', true, 'Keep downloading'))) return;
@@ -217,13 +241,17 @@ async function click(e) {
         case 'bulk-delete': {
             for (const i of data.items) if (picked.has(i.id) && !canDelete(i)) picked.delete(i.id);
             if (!picked.size) { toast('Only the person who added these, or an admin, can delete them'); return; }
-            const names = data.items.filter(i => picked.has(i.id)).map(i => i.title);
+            const reviewed = data.items.filter(i => picked.has(i.id) && canDelete(i));
+            const ids = reviewed.map(i => i.id), names = reviewed.map(i => i.title), page = pageGeneration;
+            if (!ids.length) return;
             if (!(await confirmBox(`Delete ${plural(names.length, 'book')}?`, `The files are removed from the server: ${names.slice(0, 5).join(', ')}${names.length > 5 ? ' and ' + (names.length - 5) + ' more' : ''}. Copies already saved to devices stay.`))) return;
-            await api('/api/shelf/delete', { body: { ids: [...picked] } });
+            const still = page === pageGeneration && data && reviewed.every(i => data.items.some(x => x.id === i.id && x.title === i.title && x.path === i.path && x.size === i.size && canDelete(x)));
+            if (!still) { toast('The reviewed shelf changed. Select the books again.'); return; }
+            await api('/api/shelf/delete', { body: { ids } });
             selecting = false; picked.clear(); return load();
         }
         case 'menu': {
-            const r = item || job;
+            const r = item || job; if (!r) return;
             const items = [];
             if (job) {
                 if (job.pageUrl) items.push({ label: 'Open source page', run: () => window.open(job.pageUrl, '_blank', 'noopener,noreferrer') });
@@ -249,8 +277,10 @@ async function click(e) {
 
 // ── Stats ────────────────────────────────────────────────────────────────────
 async function renderStats() {
+    const generation = ++statsGeneration, page = pageGeneration;
     let s;
-    try { s = await api('/api/stats?period=' + statsPeriod); } catch (e) { root.innerHTML = frame('stats', `<p class="err">${esc(e.message)}</p></section>`); return; }
+    try { s = await api('/api/stats?period=' + statsPeriod); } catch (e) { if (generation === statsGeneration && page === pageGeneration) root.innerHTML = frame('stats', `<p class="err">${esc(e.message)}</p></section>`); return; }
+    if (generation !== statsGeneration || page !== pageGeneration) return;
     const intro = `<p class="lede">Counted on this server and never sent anywhere. It shows what you read most and what it costs in disk space. You can switch counting off in the <a href="/admin#privacy" class="u" style="font-size:inherit;color:inherit">admin panel, under Privacy and backup</a>.</p>`;
     if (!s.enabled) { root.innerHTML = frame('stats', intro + `</section><div class="empty"><b>Counting is off</b><span>Switch on Keep stats in the admin panel, under Privacy and backup, and RaveBSD starts counting from the next download.</span><a class="btn yellow sm" href="/admin#privacy">Privacy settings</a></div>`); return; }
     const periods = [['all', 'All time'], ['year', 'This year'], ['30d', 'Last 30 days']];

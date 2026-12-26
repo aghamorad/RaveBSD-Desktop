@@ -23,11 +23,12 @@ const STATE_TEXT = { ok: ['Answering', '#5EEAB4'], slow: ['Slow on the last sear
 const TOKEN_COLOURS = ['#8FD0FF', '#FFB4A2', '#B7A4FF', '#FFD54A', '#FF9FE8', '#5EEAB4', '#A8F0FF'];
 const PILL_COLOURS = ['#FFB4A2', '#8FD0FF', '#B7A4FF', '#5EEAB4', '#FFD54A', '#FF9FE8', '#FFC070', '#A8F0FF'];
 
-let root, S, libs, ui, onBus = [], tickTimer = null;
+let root, S, libs, ui, onBus = [], tickTimer = null, pageGeneration = 0;
 const sv = () => app.settings;
 
 export async function mount(el, { path } = {}) {
     root = el;
+    const generation = ++pageGeneration;
     adminPage = path === '/admin';
     // Not an admin: the panel asks for the admin sign-in first (in private mode without a password, everyone is).
     if (adminPage && !isAdmin()) return login({ asAdmin: true });
@@ -37,7 +38,9 @@ export async function mount(el, { path } = {}) {
     listen('vpn', () => drawSection('vpn', { live: true }));
     listen('status', () => { const el = $('#attn'); if (el) patchHtml(el, attnBar()); });
     listen('hash', e => { if (e.detail === '#attention') goAttention(); });
-    libs = adminPage ? await api('/api/libraries').catch(() => null) : null;
+    const loaded = adminPage ? await api('/api/libraries').catch(() => null) : null;
+    if (generation !== pageGeneration) return;
+    libs = loaded;
     draw();
     if (location.hash === '#attention') setTimeout(goAttention, 60);
     root.addEventListener('click', onClick);
@@ -48,7 +51,7 @@ export async function mount(el, { path } = {}) {
     // Keeps "Checked 12 seconds ago" honest.
     tickTimer = setInterval(() => { const c = $('#vpn-checked'); if (c && app.status && app.status.vpn.checkedAt) c.textContent = 'Checked ' + ago(app.status.vpn.checkedAt); }, 5000);
 }
-export function unmount() { for (const [t, fn] of onBus) bus.removeEventListener(t, fn); onBus = []; clearInterval(tickTimer); }
+export function unmount() { ++pageGeneration; clearTimeout(fTimer); for (const [t, fn] of onBus) bus.removeEventListener(t, fn); onBus = []; clearInterval(tickTimer); }
 export function relayout() { draw(); }
 
 function draw() {
@@ -184,14 +187,14 @@ const mirrorList = k => ((app.status && app.status.mirrors && app.status.mirrors
 function slumCard() {
     const m = (app.status && app.status.mirrors) || { on: sv().sources.slum, groups: {} };
     const names = { libgen: 'LibGen', annas: "Anna's Archive", zlibrary: 'Z-Library' };
-    const state = !m.on ? 'Off. RaveBSD uses its built-in mirror lists and learns from its own searches.'
+    const state = ui?.slumError ? esc(ui.slumError) + '. Previous results are not a fresh check.' : !m.on ? 'Off. RaveBSD uses its built-in mirror lists and learns from its own searches.'
         : m.error ? `${esc(m.error)}. ${Object.keys(m.groups || {}).length ? 'Using recent mirror statuses.' : 'Using the built-in lists.'}`
         : m.at ? `Checked ${ago(m.at)}. Working mirrors are tried first; ones that are down go last.` : 'Checking…';
     return `<div class="card" style="margin-top:14px;display:flex;flex-direction:column;gap:14px;padding:20px 22px">
         <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px 20px">
             <div class="rt" style="flex:1 1 300px;display:flex;flex-direction:column;gap:4px"><b style="font-size:19px;font-weight:800">Pick mirrors with SLUM</b>
             <span class="desc">The <a class="u" href="https://open-slum.org" target="_blank" rel="noopener noreferrer" style="font-size:inherit">Shadow Library Uptime Monitor</a> watches these sites' mirrors. RaveBSD checks approved mirrors at startup and every 30 minutes while running. Nothing about your searches is sent. ${state}</span></div>
-            <span style="display:flex;align-items:center;gap:10px">${m.on ? '<button type="button" class="btn outline xs" data-act="slum-check">Check now</button>' : ''}${swk('sources.slum', m.on, 'Pick mirrors with SLUM')}</span></div>
+            <span style="display:flex;align-items:center;gap:10px">${m.on ? '<button type="button" class="btn outline xs" data-act="slum-check"' + (ui?.slumBusy ? ' disabled>Checking…' : '>Check now') + '</button>' : ''}${swk('sources.slum', m.on, 'Pick mirrors with SLUM')}</span></div>
         ${m.on && Object.keys(m.groups || {}).length ? `<div style="display:flex;flex-direction:column;gap:10px">${Object.entries(names).filter(([k]) => (m.groups[k] || []).length).map(([k, n]) => `<div style="display:flex;flex-wrap:wrap;align-items:center;gap:6px 8px"><b style="font-size:14px;min-width:120px">${n}</b>${m.groups[k].slice().sort((a, b) => ({ up: 0, degraded: 1, protected: 2, unknown: 2.5, down: 3 }[a.status] - { up: 0, degraded: 1, protected: 2, unknown: 2.5, down: 3 }[b.status])).map(d => `<span class="chip" style="display:inline-flex;align-items:center;gap:6px;font-size:12px;padding:4px 10px"><i style="width:8px;height:8px;border-radius:50%;background:${MIRROR_COLOURS[d.status]}"></i>${esc(d.host)} · ${MIRROR_TEXT[d.status] || d.status}</span>`).join('')}</div>`).join('')}</div>` : ''}
         </div>`;
 }
@@ -322,9 +325,10 @@ function previews() {
 function folderLine() {
     const f = ui.folders;
     if (!f) return '<span class="desc" id="fline" style="font-size:14px">Checking the folders…</span>';
+    if (f.error || !f.ebookDir || !f.audioDir) return `<span class="err" id="fline">${esc(f.error || 'Could not check the folders. Try again.')}</span>`;
     const bad = ['ebookDir', 'audioDir'].filter(k => !f[k].writable);
     if (bad.length) return `<span class="err" id="fline">${bad.length > 1 ? 'The eBooks and audiobooks folders are' : bad[0] === 'ebookDir' ? 'The eBooks folder is' : 'The audiobooks folder is'} not writable. Check the volume in compose.yaml.</span>`;
-    return `<span class="ok" id="fline">Both writable · ${size(Math.min(f.ebookDir.free, f.audioDir.free)) || '0 KB'} free</span>`;
+    return `<span class="ok" id="fline">Both writable · ${size(Math.min(f.ebookDir.free, f.audioDir.free)) || '0 B'} free</span>`;
 }
 function shelves() {
     const s = sv().shelves;
@@ -441,13 +445,18 @@ async function patch(name, value, { quiet = true } = {}) {
         return true;
     } catch (e) { toast(e.message); return false; }
 }
-let fTimer;
+let fTimer, folderGeneration = 0;
 function checkFolders() {
     clearTimeout(fTimer);
+    const generation = pageGeneration, request = ++folderGeneration;
     fTimer = setTimeout(async () => {
         const s = sv().shelves;
-        try { ui.folders = await api('/api/folders', { body: { ebookDir: s.ebookDir, audioDir: s.audioDir } }); } catch (e) { ui.folders = null; }
-        const el = $('#fline'); if (el) el.outerHTML = folderLine();
+        let result;
+        try { result = await api('/api/folders', { body: { ebookDir: s.ebookDir, audioDir: s.audioDir } }); }
+        catch (e) { result = { error: e.message }; }
+        if (generation !== pageGeneration || request !== folderGeneration) return;
+        ui.folders = result;
+        const el = $('#fline',root); if (el) el.outerHTML = folderLine();
     }, 250);
 }
 async function testQbit(silent) {
@@ -562,7 +571,19 @@ async function click(e) {
             await api('/api/creds', { body: { [src === 'zlib' ? 'zlib' : 'mobilism']: null } }); toast('Login removed'); return reloadLibs();
         }
         case 'libs': ui.libsOpen = !ui.libsOpen; return drawSection('libraries');
-        case 'slum-check': t.disabled = true; await api('/api/slum', { method: 'POST' }).catch(() => {}); await refreshStatus(); return drawSection('libraries');
+        case 'slum-check': {
+            if (ui.slumBusy) return;
+            const generation = pageGeneration;
+            ui.slumBusy = true; ui.slumError = ''; drawSection('libraries');
+            try { const result = await api('/api/slum', { method: 'POST' }); if (result?.error) throw new Error(result.error); }
+            catch (err) { if (generation === pageGeneration) ui.slumError = err.message || 'Could not check the monitor'; }
+            finally {
+                if (generation === pageGeneration) { ui.slumBusy = false; drawSection('libraries'); }
+                const refreshed = await refreshStatus();
+                if (generation === pageGeneration) { if (!refreshed && !ui.slumError) ui.slumError = 'Could not refresh the displayed status'; drawSection('libraries'); }
+            }
+            return;
+        }
         case 'linkskind': ui.linksKind = t.dataset.v; return drawSection('libraries');
         case 'rmlink': {
             const list = sv().justLinks[ui.linksKind].filter((_, i) => i !== +t.dataset.i);

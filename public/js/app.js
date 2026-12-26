@@ -18,7 +18,7 @@ const ROUTES = {
     '/admin': () => import('./settings.js'),
 };
 const root = $('#app');
-let current = null;
+let current = null, renderGeneration = 0, statusGeneration = 0;
 
 export async function go(path, { replace = false, state = null } = {}) {
     if (replace) history.replaceState(state, '', path); else history.pushState(state, '', path);
@@ -42,17 +42,22 @@ const PAGE_BG = { '/': 'var(--glow-home)', '/results': null, '/shelf': 'var(--gl
 export function setBg(css) { $('#bg').style.background = css; }
 
 async function render() {
+    const generation = ++renderGeneration;
     const path = location.pathname in ROUTES ? location.pathname : '/';
     if (current && current.unmount) current.unmount();
+    current = null;
     document.body.classList.remove('bar-away');
     const mod = await ROUTES[path]();
+    if (generation !== renderGeneration) return;
     current = mod;
     if (PAGE_BG[path]) setBg(PAGE_BG[path]);
     drawNav(path);
     // Each page gets a fresh element, so listeners from the previous page cannot fire here.
     const el = document.createElement('div');
     root.replaceChildren(el);
-    await mod.mount(el, { path, state: history.state });
+    try { await mod.mount(el, { path, state: history.state }); }
+    catch (error) { if (generation === renderGeneration) el.innerHTML = `<main class="page"><p role="alert" class="err">${esc(error.message || "Could not load this page.")}</p><a class="btn outline" href="./">Return to Discover</a></main>`; return; }
+    if (generation !== renderGeneration) return;
     if (location.hash) { const t = document.getElementById(location.hash.slice(1)); if (t) setTimeout(() => t.scrollIntoView(), 50); }
     else if (!history.state || !history.state.keepScroll) scrollTo(0, 0);
 }
@@ -93,7 +98,12 @@ export function showChrome(show) { $('#topnav').hidden = !show; $('#tabbar').sty
 
 // ── Status and live events ───────────────────────────────────────────────────
 export async function refreshStatus() {
-    try { app.status = await api('/api/status'); drawNav(); emit('status', app.status); } catch (e) { /* offline */ }
+    const generation = ++statusGeneration;
+    try {
+        const status = await api('/api/status');
+        if (generation !== statusGeneration) return false;
+        app.status = status; drawNav(); emit('status', app.status); return true;
+    } catch (e) { return false; }
 }
 export async function refreshSettings() { app.settings = await api('/api/settings'); emit('settings', app.settings); return app.settings; }
 // Public mode follows the settings, however they were refreshed.
@@ -194,9 +204,17 @@ async function boot() {
     if (!app.session.setupDone) {
         showChrome(false);
         const m = await import('./setup.js');
-        return m.mount(root, { done: () => { root.onclick = root.oninput = null; showChrome(true); start(); } });
+        return m.mount(root, { done: () => { root.onclick = root.oninput = null; showChrome(true); startSafely(); } });
     }
-    start();
+    await startSafely();
+}
+async function startSafely() {
+    try { await start(); }
+    catch (e) {
+        showChrome(false);
+        root.innerHTML = `<div class="gate"><p class="lede" role="alert">Could not start RaveBSD: ${esc(e.message || "server unavailable")}</p><button id="startup-retry" type="button" class="btn yellow">Try again</button></div>`;
+        $('#startup-retry').onclick = () => { location.reload(); };
+    }
 }
 let swReg = null;
 async function start() {
