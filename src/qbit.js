@@ -49,15 +49,16 @@ export async function testConnection(over) {
     } finally { if (over) forgetSession(); } // later calls log in with the saved values again
 }
 
-export async function addMagnet(magnet) {
+export async function addMagnet(magnet, tag) {
     const category = settings.qbit.category || 'ravebsd';
     // Creating a category that exists answers 409; that is fine.
     await call('/api/v2/torrents/createCategory', { form: { category, savePath: '' } }).catch(() => {});
     let r;
     // 409: qBittorrent already has this torrent. That is fine, RaveBSD will follow it.
-    try { r = await call('/api/v2/torrents/add', { form: { urls: magnet, category } }); }
-    catch (e) { if (/ 409$/.test(e.message)) return; throw e; }
+    try { r = await call('/api/v2/torrents/add', { form: { urls: magnet, category, ...(tag ? { tags: tag } : {}) } }); }
+    catch (e) { if (/ 409$/.test(e.message)) return false; throw e; }
     if (typeof r === 'string' && /fail/i.test(r)) throw new Error('qBittorrent did not accept the magnet');
+    return true;
 }
 
 export async function torrentInfo(hash) {

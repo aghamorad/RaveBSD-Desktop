@@ -23,8 +23,7 @@ export function listFiles(dir, base = dir) {
 }
 
 // Writes the zip of `dir` to the writable `out` (an http response). `prefix` is the folder name inside the zip.
-export async function zipFolder(dir, out, prefix) {
-    const files = listFiles(dir);
+export async function zipFolder(dir, out, prefix, files = listFiles(dir)) {
     const central = [];
     let offset = 0;
     // Waits for the socket to take more. If the device hangs up, stop instead of waiting forever.
@@ -54,9 +53,9 @@ export async function zipFolder(dir, out, prefix) {
 }
 
 // Size of the zip zipFolder will write, for the "Save as .zip · 412 MB" label and Content-Length.
-export function zipSize(dir, prefix) {
+export function zipSize(dir, prefix, files = listFiles(dir)) {
     let total = 22;
-    for (const f of listFiles(dir)) {
+    for (const f of files) {
         const n = Buffer.byteLength((prefix ? prefix + '/' : '') + f.rel, 'utf8');
         total += 30 + n + fs.statSync(f.abs).size + 16 + 46 + n;
     }

@@ -59,7 +59,7 @@ const fingerprint = r => r.md5 ? 'md5:' + String(r.md5).toLowerCase() : r.infoHa
     : r.identifier ? 'ia:' + r.identifier + ':' + (r.format || '') : 'url:' + (r.directUrl || r.downloadUrl || r.id);
 
 // What the page sees of a job (never the link, nor which visitors share it).
-const pub = j => { const { link, hash, md5, ctrl, part, owners, fp, ip, ...rest } = j; return rest; };
+const pub = j => { const { link, hash, md5, ctrl, part, owners, fp, ip, transferReceipt, ...rest } = j; return rest; };
 export const listJobs = me => shelf.jobs.filter(j => canSee(me, j)).map(pub);
 export const listShelf = me => shelf.items.filter(i => canSee(me, i));
 export const activeCount = me => shelf.jobs.filter(j => j.state !== 'failed' && canSee(me, j)).length;
@@ -209,7 +209,7 @@ async function drop(j) {
     shelf.jobs = shelf.jobs.filter(x => x !== j);
     if (j.ctrl) j.ctrl.abort();
     if (j.part) fs.rm(j.part, { force: true }, () => {});
-    if (j.how === 'qbit' && j.hash && j.state !== 'failed') await qbit.removeTorrent(j.hash, true).catch(() => {});
+    if (j.how === 'qbit' && j.hash && j.state !== 'failed') await removeOwnedTorrent(j);
 }
 
 function fail(j, msg) {
@@ -341,10 +341,39 @@ async function runDirect(j) {
 }
 
 // ── qBittorrent ──────────────────────────────────────────────────────────────
+// A magnet can already be seeding outside RaveBSD. Finding the hash is never permission to
+// remove that transfer or its data. A receipt belongs to one job and one configured server.
+const qbitServer = () => String(settings.qbit.url || '').replace(/\/+$/, '');
+async function removeOwnedTorrent(j) {
+    const receipt = j.transferReceipt;
+    if (!receipt || !j.hash || receipt.server !== qbitServer()) return;
+    if (shelf.jobs.some(other => other !== j && other.how === 'qbit' && other.hash === j.hash && other.state !== 'failed')) return;
+    try {
+        const t = await qbit.torrentInfo(j.hash);
+        const tags = String(t?.tags || '').split(',').map(t => t.trim());
+        // A transfer filed from inside (or around) a shelf cannot be removed remotely:
+        // qBittorrent would otherwise delete the library source under the new row.
+        if (!t?.content_path) return;
+        const src = path.resolve(qbit.mapPath(t.content_path));
+        if (['audiobook','ebook'].some(k => {
+            const d = dirFor(k); return src === d || src.startsWith(d + path.sep) || d.startsWith(src + path.sep);
+        })) return;
+        if (receipt.server === qbitServer() && t?.hash?.toLowerCase() === j.hash.toLowerCase() && tags.includes(receipt.tag))
+            await qbit.removeTorrent(j.hash, true);
+    } catch { /* Leave uncertain or unreachable transfers alone. */ }
+}
 async function addToQbit(j) {
     try {
-        // One qBittorrent already has (handed over before a restart, or added by hand) is followed, not added again.
-        if (!(j.hash && await qbit.torrentInfo(j.hash))) await qbit.addMagnet(j.link);
+        if (!j.hash) throw new Error('Cannot identify this torrent');
+        // Persist intent before adding: if the app stops halfway, existing untagged torrents remain borrowed.
+        if (!await qbit.torrentInfo(j.hash)) {
+            if (!shelf.jobs.includes(j)) return;
+            const receipt = { server: qbitServer(), tag: 'ravebsd-' + newId() };
+            j.transferReceipt = receipt;
+            save();
+            if (!await qbit.addMagnet(j.link, receipt.tag)) delete j.transferReceipt;
+        }
+        if (!shelf.jobs.includes(j)) { await removeOwnedTorrent(j); return; }
         j.state = 'downloading'; j.addedToQbit = Date.now();
         save(); announceJobs();
         watchTorrents();
@@ -369,7 +398,7 @@ function watchTorrents() {
                 j.progress = Math.min(1, t.progress || 0); j.speed = t.dlspeed || 0; j.peers = (t.num_seeds || 0) + (t.num_leechs || 0);
                 j.total = t.size || t.total_size || j.total; j.bytes = Math.round(j.total * j.progress); j.eta = t.eta;
                 const vid = j.owner && j.owner.type === 'visitor' && (j.owners || [])[0];
-                if (vid && j.total > quota() - visitorUsage(vid, j)) { await qbit.removeTorrent(j.hash, true).catch(() => {}); fail(j, `That would go over your space here (${mb(quota())} each)`); continue; }
+                if (vid && j.total > quota() - visitorUsage(vid, j)) { await removeOwnedTorrent(j); fail(j, `That would go over your space here (${mb(quota())} each)`); continue; }
                 if (qbit.isComplete(t)) { j.state = 'renaming'; announceJobs(); await finishTorrent(j, t); }
             } catch (e) { j.qbitError = 'Could not reach qBittorrent'; }
         } } finally { round = false; }
@@ -390,7 +419,7 @@ async function finishTorrent(j, t) {
         const files = st.isDirectory() ? listFiles(src).map(f => f.abs) : [src];
         j.originalName = path.basename(src);
         await fileIt(j, files, { copy: true, srcRoot: st.isDirectory() ? src : '' });
-        if (settings.qbit.onFinish === 'move') await qbit.removeTorrent(j.hash, true).catch(() => {});
+        if (settings.qbit.onFinish === 'move') await removeOwnedTorrent(j);
     } catch (e) { fail(j, e.message); }
 }
 
@@ -399,17 +428,43 @@ const exists = p => fs.existsSync(p);
 // Names being filed right now count as taken, so two downloads of the same book never pick the same one.
 const filing = new Set();
 const taken = p => filing.has(p) || exists(p);
-async function place(from, to, copy) {
-    await fsp.mkdir(path.dirname(to), { recursive: true });
-    if (!copy) try { await fsp.rename(from, to); return; } catch (e) { /* another disk: copy it */ }
-    // Under a temporary name until complete, so a copy cut short (a restart) never passes for the book.
-    const tmp = to + '.incoming';
-    try { await fsp.copyFile(from, tmp); await fsp.rename(tmp, to); } catch (e) { await fsp.rm(tmp, { force: true }); throw e; }
-    if (!copy) await fsp.rm(from, { force: true });
+// A shelf entry is not ownership of everything somebody may later put at that pathname.
+const stamp = p => {
+    const st = fs.lstatSync(p, { bigint: true });
+    if (!st.isFile()) throw new Error('Not a regular shelf file');
+    return [st.dev, st.ino, st.birthtimeNs, st.mtimeNs, st.size].map(String).join(':');
+};
+const matches = (p, mark) => { try { return !!mark && stamp(p) === mark; } catch { return false; } };
+const inside = (dir, p) => {
+    const r = path.resolve(dir, p), rel = path.relative(dir, r);
+    if (!rel || rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel)) throw new Error('Bad file name');
+    return r;
+};
+// Accept an explicitly configured shelf mount/alias, not a redirected descendant.
+function regularParents(root, target) {
+    const rel = path.relative(root, inside(root, target));
+    let cur = root;
+    for (const segment of rel.split(path.sep).slice(0, -1)) {
+        cur = path.join(cur, segment);
+        let st; try { st = fs.lstatSync(cur); } catch (e) { if (e.code === 'ENOENT') return; throw e; }
+        if (!st.isDirectory()) throw new Error('Shelf destination is not an ordinary folder');
+    }
 }
-// Every target must stay inside the shelf folder, whatever the template or the source said.
-const inside = (dir, p) => { const r = path.resolve(dir, p); if (r !== dir && !r.startsWith(dir + path.sep)) throw new Error('Bad file name'); return r; };
-
+async function stageFor(target) {
+    const dir = path.dirname(target);
+    await fsp.mkdir(dir, { recursive: true });
+    return fsp.mkdtemp(path.join(dir, '.ravebsd-stage-'));
+}
+const identityMatches = (item, p) => !!item && item.path === p && matches(p, item.memberStamps?.[0]?.stamp) && item.memberStamps[0].name === '';
+// Commit a complete file without replacing an unrelated file. If hard links are not supported
+// (e.g. exFAT), exclusive copy still refuses a collision. The row is added after the copy completes.
+async function installNewFile(from, to) {
+    try { await fsp.link(from, to); }
+    catch (e) {
+        if (!['EPERM','ENOTSUP','EOPNOTSUPP','EXDEV','ENOSYS'].includes(e.code)) throw e;
+        await fsp.copyFile(from, to, fs.constants.COPYFILE_EXCL);
+    }
+}
 // Exported for the tests.
 export async function fileIt(j, files, { copy = false, srcRoot = '' } = {}) {
     j.state = 'renaming'; j.progress = 1; announceJobs();
@@ -417,67 +472,97 @@ export async function fileIt(j, files, { copy = false, srcRoot = '' } = {}) {
     const book = { author: j.author, title: j.title, year: j.year, series: j.series, narrator: j.narrator };
     const rename = settings.shelves.rename;
     const dup = settings.shelves.duplicate;
-    let mainPath, placed = [];
-
+    let mainPath, placed = [], retained = '';
+    if (!files.length) throw new Error('There were no files to put on the shelf');
+    // Count each source once; do not stat every possible pair inside a sort comparator.
     const audio = files.filter(f => AUDIO_EXT.test(f));
     const multi = j.kind === 'audiobook' && audio.length > 1;
     if (!multi) {
-        // One file: the book itself (for torrents, the biggest matching file).
-        const pick = files.length === 1 ? files[0]
-            : (j.kind === 'audiobook' ? audio : files.filter(f => /\.(epub|pdf|mobi|azw3?|fb2|djvu|cbz|cbr|txt|rtf|docx?)$/i.test(f)))
-                .concat(files).sort((a, b) => fs.statSync(b).size - fs.statSync(a).size)[0];
-        const ext = (pick.match(/\.([a-z0-9]{2,5})$/i) || [])[1] && !pick.endsWith('.part') ? pick.match(/\.([a-z0-9]{2,5})$/i)[1] : j.format || 'bin';
-        j.format = ext.toLowerCase();
+        const eligible = j.kind === 'audiobook' ? audio : files.filter(f => /\.(epub|pdf|mobi|azw3?|fb2|djvu|cbz|cbr|txt|rtf|docx?)$/i.test(f));
+        const pool = files.length === 1 ? files : eligible;
+        if (!pool.length) throw new Error('No matching book file was found');
+        const pick = pool.map(f => ({ f, size: fs.statSync(f).size })).reduce((a,b) => a.size >= b.size ? a : b).f;
+        const ext = path.extname(pick).slice(1);
+        j.format = (ext && ext !== 'part' ? ext : j.format || 'bin').toLowerCase();
         let rel;
         if (!rename) rel = safeSegment(settings.shelves.tidy ? tidyName(j.originalName || path.basename(pick)) : (j.originalName || path.basename(pick))) || j.id + '.' + j.format;
         else rel = j.kind === 'audiobook' ? singleFileAudiobook(templateFor(j.kind), { ...book, ext: j.format })
             : applyTemplate(templateFor(j.kind), { ...book, ext: j.format }, { tidy: settings.shelves.tidy });
         let target = inside(dir, rel);
+        regularParents(dir, target);
+        let replace = null;
         if (taken(target)) {
             if (dup === 'skip') return finish(j, null, 'Already on your shelf, so it was skipped', target);
-            // "Replace it" never replaces a file another download is still writing.
-            if (dup === 'both' || filing.has(target)) target = numberedPath(target, taken);
+            if (dup === 'replace' && !filing.has(target)) replace = shelf.items.find(i => identityMatches(i, target));
+            if (!replace) {
+                if (dup === 'replace') retained = 'Kept the old file and filed the new copy separately';
+                target = numberedPath(target, taken);
+            }
         }
         filing.add(target);
-        try { await place(pick, target, copy); } finally { filing.delete(target); }
-        mainPath = target; placed = [target];
+        let stage;
+        try {
+            stage = await stageFor(target);
+            const staged = path.join(stage, 'file');
+            // A direct .part is ours; all other source files can belong to a person or a separate app.
+            if (!copy && pick === j.part) {
+                try { await fsp.rename(pick, staged); } catch (e) { if (e.code !== 'EXDEV') throw e; await fsp.copyFile(pick, staged); }
+            } else await fsp.copyFile(pick, staged);
+            if (replace) {
+                if (!identityMatches(replace, target)) throw new Error('The previous shelf file changed. Nothing was replaced.');
+                await fsp.rename(staged, target);
+            } else await installNewFile(staged, target);
+            mainPath = target; placed = [target];
+        } finally { if (stage) await fsp.rm(stage, { recursive: true, force: true }); filing.delete(target); }
     } else {
-        // Many tracks: a folder named from the template, tracks numbered in order, cover alongside.
         audio.sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
         let folder;
         if (!rename) folder = inside(dir, safeSegment(path.basename(srcRoot || j.title)) || j.id);
         else folder = inside(dir, applyTemplate(templateFor(j.kind), { ...book, track: 1, trackCount: audio.length, ext: 'x' }).split('/').slice(0, -1).join('/') || safeSegment(j.title) || j.id);
+        regularParents(dir, folder);
         if (taken(folder)) {
             if (dup === 'skip') return finish(j, null, 'Already on your shelf, so it was skipped', folder);
-            if (dup === 'both' || filing.has(folder)) folder = numberedPath(folder, taken);
+            // A folder may have gained personal files. Never recursively replace a live library folder.
+            if (dup === 'replace') retained = 'Kept the old folder and filed the new tracks separately';
+            folder = numberedPath(folder, taken);
         }
         filing.add(folder);
-        // Built under a temporary name and renamed when complete, so a folder cut short never passes for the book.
-        const building = folder + '.incoming';
+        let stage;
         try {
-            await fsp.rm(building, { recursive: true, force: true });
+            stage = await stageFor(folder);
+            const building = path.join(stage, 'tracks');
+            await fsp.mkdir(building);
             const tpl = templateFor(j.kind);
-            for (let i = 0; i < audio.length; i++) {
-                const ext = audio[i].match(/\.([a-z0-9]+)$/i)[1].toLowerCase();
-                const name = rename ? applyTemplate(tpl, { ...book, track: i + 1, trackCount: audio.length, ext }).split('/').pop() : path.relative(srcRoot, audio[i]);
-                const target = inside(building, name);
-                await place(audio[i], target, copy);
+            const add = async (src, rel) => {
+                const target = numberedPath(inside(building, rel), taken);
+                await fsp.mkdir(path.dirname(target), { recursive: true });
+                await fsp.copyFile(src, target, fs.constants.COPYFILE_EXCL);
                 placed.push(path.join(folder, path.relative(building, target)));
+            };
+            for (let i = 0; i < audio.length; i++) {
+                const ext = path.extname(audio[i]).slice(1).toLowerCase();
+                const name = rename ? applyTemplate(tpl, { ...book, track: i + 1, trackCount: audio.length, ext }).split('/').pop() : srcRoot ? path.relative(srcRoot, audio[i]) : path.basename(audio[i]);
+                await add(audio[i], name);
             }
             const cover = files.find(f => IMAGE_EXT.test(f));
-            if (cover) await place(cover, path.join(building, 'cover' + path.extname(cover).toLowerCase().replace('jpeg', 'jpg')), copy).catch(() => {});
-            else if (/^https?:\/\//.test(j.coverUrl || '')) await saveCover(j.coverUrl, path.join(building, 'cover.jpg')).catch(() => {});
-            if (exists(folder)) await fsp.rm(folder, { recursive: true, force: true }); // "Replace it"
+            if (cover) await add(cover, 'cover' + path.extname(cover).toLowerCase().replace('jpeg', 'jpg'));
+            else if (/^https?:\/\//.test(j.coverUrl || '')) {
+                const c = path.join(building, 'cover.jpg');
+                await saveCover(j.coverUrl, c).catch(() => {});
+                if (exists(c)) placed.push(path.join(folder, 'cover.jpg'));
+            }
+            if (exists(folder)) throw new Error('The destination folder changed. Nothing was replaced.');
             await fsp.rename(building, folder);
-        } catch (e) { await fsp.rm(building, { recursive: true, force: true }); throw e; }
-        finally { filing.delete(folder); }
-        j.format = (audio[0].match(/\.([a-z0-9]+)$/i)[1] || '').toLowerCase();
-        mainPath = folder;
-        j.tracks = audio.length;
+        } finally { if (stage) await fsp.rm(stage, { recursive: true, force: true }); filing.delete(folder); }
+        j.format = path.extname(audio[0]).slice(1).toLowerCase();
+        mainPath = folder; j.tracks = audio.length;
     }
     let size = 0;
-    for (const p of placed) size += (await fsp.stat(p)).size;
-    return finish(j, { path: mainPath, size, tracks: j.tracks || 1 });
+    const memberStamps = placed.map(p => {
+        size += fs.statSync(p).size;
+        return { name: path.relative(mainPath, p).split(path.sep).join('/'), stamp: stamp(p) };
+    });
+    return finish(j, { path: mainPath, size, tracks: j.tracks || 1, memberStamps }, retained);
 }
 
 // The result's cover next to an audiobook's tracks, for players that show folder art. At most 5 MB.
@@ -501,7 +586,7 @@ function finish(j, filed, note, skipped) {
             id: newId(), kind: j.kind, title: j.title, author: j.author, year: j.year, series: j.series, narrator: j.narrator,
             format: j.format, size: filed.size, tracks: filed.tracks, source: j.source, pageUrl: j.pageUrl, coverUrl: j.coverUrl,
             how: j.how, path: filed.path, originalName: j.originalName || '', addedAt: Date.now(), savedAt: 0, removedAt: 0, moved: false,
-            fp: j.fp || '', addedBy: j.owner || { type: 'admin' },
+            memberStamps: filed.memberStamps, fp: j.fp || '', addedBy: j.owner || { type: 'admin' },
             // Fetched for visitors: theirs until it expires, then removed from the server.
             ...(owners.length ? { visitorsOnly: !!(j.owner && j.owner.type === 'visitor'), owners: owners.map(id => ({ id, at: Date.now(), savedAt: 0 })) } : {}),
             ...(orphan ? { visitorsOnly: true, owners: [] } : {}),
@@ -531,12 +616,50 @@ function finish(j, filed, note, skipped) {
 export const getItem = id => shelf.items.find(i => i.id === id);
 
 // The file to send to a device, checked to still be inside a shelf folder.
-export function fileFor(item) {
+export function fileFor(item, requireComplete = true) {
     if (!item || item.removedAt || item.moved) return null;
     const p = path.resolve(item.path);
-    const okDir = [dirFor('ebook'), dirFor('audiobook')].some(d => p.startsWith(d + path.sep));
-    if (!okDir || !exists(p)) return null;
-    return { path: p, isDir: fs.statSync(p).isDirectory() };
+    try {
+        const root = dirFor(item.kind);
+        regularParents(root, p);
+        const st = fs.lstatSync(p);
+        if (!st.isDirectory() && !st.isFile()) return null;
+        if (item.memberStamps && !st.isDirectory() && !identityMatches(item, p)) return null;
+        const f = { path: p, isDir: st.isDirectory() };
+        if (f.isDir && requireComplete && Array.isArray(item.memberStamps)) {
+            f.members = shelfMembers(item, f);
+            if (!f.members.length || f.members.length !== item.memberStamps.length) return null;
+        }
+        return f;
+    } catch { return null; }
+}
+
+// The manifest contains only what this job filed. Never include a later annotation in a download.
+export function shelfMembers(item, f) {
+    if (!f?.isDir || !Array.isArray(item.memberStamps)) return undefined;
+    const members = [];
+    for (const entry of item.memberStamps) {
+        try {
+            const abs = inside(f.path, entry.name);
+            regularParents(dirFor(item.kind), abs);
+            if (matches(abs, entry.stamp)) members.push({ abs, rel: entry.name });
+        } catch { /* file replaced, moved or no longer reachable: not our asset */ }
+    }
+    return members;
+}
+async function removeFiled(item) {
+    const f = fileFor(item, false);
+    if (!f) return;
+    if (!f.isDir) { await fsp.unlink(f.path); return; }
+    // Old folders have no ownership record. Leave their contents untouched rather than guess.
+    const dirs = new Set([f.path]);
+    for (const member of shelfMembers(item, f) || []) {
+        await fsp.unlink(member.abs);
+        for (let d = path.dirname(member.abs); d !== f.path; d = path.dirname(d)) dirs.add(d);
+    }
+    for (const d of [...dirs].sort((a,b) => b.length - a.length)) {
+        try { await fsp.rmdir(d); } catch (e) { if (!['ENOTEMPTY','EEXIST','ENOENT'].includes(e.code)) throw e; }
+    }
 }
 
 // Stats count a book's first save (a visitor's: the first save of their copy), not every save after.
@@ -558,8 +681,7 @@ export async function deleteItems(ids, me) {
             item.owners = item.owners.filter(o => o.id !== me.vid);
             if (!item.visitorsOnly || item.owners.length) { save(); emit('shelf', {}); continue; }
         } else if (me && me.role === 'user' && !(item.addedBy && item.addedBy.id === me.user.id)) continue;
-        const f = fileFor(item);
-        if (f) await fsp.rm(f.path, { recursive: true, force: true });
+        await removeFiled(item);
         await pruneDirs(item);
         gone.push(id);
     }
@@ -591,6 +713,7 @@ export function forget(id, me) {
 async function pruneDirs(item) {
     let d = path.dirname(path.resolve(item.path));
     const root = dirFor(item.kind);
+    try { regularParents(root, item.path); } catch { return; }
     while (d.startsWith(root + path.sep)) { try { await fsp.rmdir(d); } catch (e) { break; } d = path.dirname(d); }
 }
 
@@ -638,15 +761,13 @@ export async function tidy(now = Date.now()) {
         if (left.length !== i.owners.length) { i.owners = left; changed = true; }
     }
     for (const i of shelf.items.filter(x => x.visitorsOnly && !x.owners.length && !x.removedAt)) {
-        const f = fileFor(i);
-        if (f) { await fsp.rm(f.path, { recursive: true, force: true }).catch(() => {}); await pruneDirs(i); }
+        try { await removeFiled(i); await pruneDirs(i); } catch { continue; }
         shelf.items = shelf.items.filter(x => x !== i); changed = true;
     }
     if (!settings.storage.removeAfterSaved) { if (changed) { shelfKeys = onShelfKeys(); save(); emit('shelf', {}); } return; }
     for (const i of shelf.items) {
         if (i.visitorsOnly || !i.savedAt || i.removedAt || i.moved || now - i.savedAt < 864e5) continue;
-        const f = fileFor(i);
-        if (f) { await fsp.rm(f.path, { recursive: true, force: true }).catch(() => {}); await pruneDirs(i); }
+        try { await removeFiled(i); await pruneDirs(i); } catch { continue; }
         i.removedAt = Date.now(); changed = true;
     }
     if (changed) { shelfKeys = onShelfKeys(); save(); emit('shelf', {}); }

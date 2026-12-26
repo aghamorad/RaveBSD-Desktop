@@ -256,7 +256,7 @@ function viewSettings(me) {
 }
 // A shelf item as a non-admin sees it: its place inside the shelf, not on the disk.
 function viewItem(i, me) {
-    const { owners, fp, ...rest } = i;
+    const { owners, fp, memberStamps, ...rest } = i;
     const out = { ...rest };
     if (me.role !== 'admin') {
         const root = path.resolve(i.kind === 'audiobook' ? settings.shelves.audioDir : settings.shelves.ebookDir);
@@ -384,7 +384,7 @@ async function api(req, res, url, me) {
         jobs.checkMoved();
         const items = jobs.listShelf(me).map(i => {
             const f = jobs.fileFor(i);
-            return { ...viewItem(i, me), available: !!f, saveSize: f && f.isDir ? zipSize(f.path, path.basename(f.path)) : i.size };
+            return { ...viewItem(i, me), available: !!f, saveSize: f && f.isDir ? zipSize(f.path, path.basename(f.path), f.members) : i.size };
         });
         // Visitors see their own room; everyone else the disk's.
         if (me.role === 'visitor') return send(res, 200, { items, jobs: jobs.listJobs(me), mine: { used: jobs.visitorUsage(me.vid), quota: settings.visitors.quotaMB * 1e6, keepDays: settings.visitors.keepDays } });
@@ -519,8 +519,9 @@ function sendShelfFile(req, res, id, url, me) {
     const disp = `attachment; filename="${name.replace(/[^\x20-\x7e]|"/g, '_')}"; filename*=UTF-8''${encodeURIComponent(name)}`;
     const done = () => { if (!res.destroyed || res.writableFinished) jobs.markSaved(item, me); };
     if (f.isDir) {
-        res.writeHead(200, { 'Content-Type': 'application/zip', 'Content-Length': zipSize(f.path, base), 'Content-Disposition': disp, ...SECURITY });
-        zipFolder(f.path, res, base).then(() => { res.end(); done(); }, () => res.destroy());
+        const members = f.members;
+        res.writeHead(200, { 'Content-Type': 'application/zip', 'Content-Length': zipSize(f.path, base, members), 'Content-Disposition': disp, ...SECURITY });
+        zipFolder(f.path, res, base, members).then(() => { res.end(); done(); }, () => res.destroy());
         return;
     }
     const size = fs.statSync(f.path).size;
