@@ -22,4 +22,4 @@ trap 'rm -rf "$WORK"' EXIT
   "$ROOT_DIR/RaveBSD/Sources/Core/"*.swift \
   "$ROOT_DIR/RaveBSD/Tests/RaveBSDTests.swift"
 
-"$WORK/RaveBSDTests"
+RAVE_TEST_NODE="$(command -v node)" "$WORK/RaveBSDTests"

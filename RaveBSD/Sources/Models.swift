@@ -28,7 +28,7 @@ enum NavSection: String, CaseIterable, Identifiable {
         case .stats: return "Reading counts and library disk usage on your Mac"
         case .settings: return "Theme, animations, and this device's preferences"
         case .admin: return "Library logins, mirror health, folders, qBittorrent, and VPN"
-        case .engine: return "Built-in Node engine health, GitHub self-updates, and recovery"
+        case .engine: return "Built-in Node engine health, manual release checks, and recovery"
         }
     }
 
@@ -66,10 +66,12 @@ enum NavSection: String, CaseIterable, Identifiable {
     }
 
     static func from(webPath: String) -> NavSection {
-        if webPath.hasPrefix("/shelf/stats") { return .stats }
-        if webPath.hasPrefix("/shelf") { return .shelf }
-        if webPath.hasPrefix("/admin") { return .admin }
-        if webPath.hasPrefix("/settings") { return .settings }
+        let path = webPath.prefix { $0 != "?" && $0 != "#" }
+        func route(_ name: String) -> Bool { path == name || path.hasPrefix(name + "/") }
+        if route("/shelf/stats") { return .stats }
+        if route("/shelf") { return .shelf }
+        if route("/admin") { return .admin }
+        if route("/settings") { return .settings }
         return .discover
     }
 }

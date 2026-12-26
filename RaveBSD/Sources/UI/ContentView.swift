@@ -28,7 +28,7 @@ struct ContentView: View {
         }
         .alert("A new update is ready", isPresented: $state.showUpdateAlert, presenting: state.pendingUpdate) { info in
             Button("Later", role: .cancel) {}
-            Button("View Release") { NSWorkspace.shared.open(UpdateChecker.releasesURL) }
+            Button("View Release") { NSWorkspace.shared.open(info.releaseURL) }
         } message: { info in
             Text("RaveBSD v\(info.latestVersion) is ready (\(info.summary)). Download the updated app from GitHub Releases.")
         }
@@ -361,10 +361,7 @@ struct ContentView: View {
                     }
                     .buttonStyle(RaveCapsuleButtonStyle(tint: Theme.accent, prominent: true, foreground: .black))
 
-                    Button("Restore Built-In Engine") {
-                        Task { await state.engineManager.restoreBundledAndRestart() }
-                    }
-                    .buttonStyle(RaveCapsuleButtonStyle(tint: Theme.gold, prominent: false))
+
                 }
             default:
                 ProgressView()

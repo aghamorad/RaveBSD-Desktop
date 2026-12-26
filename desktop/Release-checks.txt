@@ -1,0 +1,22 @@
+Release handoff for maintainers
+
+The Mac updater is a release notice, not an installer. A notice needs the official
+stable tag, exact universal Mac ZIP, and its publisher-reported SHA-256 digest.
+If GitHub metadata is unavailable, check the official Releases page yourself.
+A metadata match is not a local download verification or Apple notarization.
+
+Both packagers export only committed engine assets in desktop/engine-manifest.txt.
+Review new/removed asset paths and update that manifest before building. Commit
+the intended release source, use a clean checkout, then stage fresh dependencies
+from its lockfile; local node_modules, browser caches and working notes are not
+inputs. The Mac candidate appears in Distribution/mac-VERSION/. The Windows x64
+candidate is Distribution/RaveBSD-VERSION-windows-x64.zip. Existing candidates
+are not replaced. Build in a fresh checkout for a rerun; keep previous bundles.
+
+Run test_swift.sh, typecheck.sh, check_harness.py, and node --test
+script/test-desktop-shell.mjs locally. On native Windows x64 run the packaging
+and smoke PowerShell scripts, then launch the exact extracted ZIP in Explorer.
+Run the extracted Mac release on the intended machines and test a manual
+rollback with a new test account and a disposable shelf. Record hashes. Do not
+treat the synthetic listener or Linux/macOS Node tests as Windows, Finder,
+Gatekeeper, signer, or physical Intel evidence.

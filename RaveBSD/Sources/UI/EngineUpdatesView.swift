@@ -116,7 +116,7 @@ struct EngineUpdatesView: View {
                             .foregroundStyle(.secondary)
                     }
                     Spacer()
-                    Link("View Release", destination: UpdateChecker.releasesURL)
+                    Link("View Release", destination: info.releaseURL)
                         .buttonStyle(RaveCapsuleButtonStyle(tint: Theme.gold, prominent: true, foreground: .black))
                 }
                 .padding(12)

@@ -38,9 +38,8 @@ cp "$ROOT_DIR/Resources/AppIcon-1024.png" "$APP/Contents/Resources/AppIcon-1024.
 cp "$ROOT_DIR/vendor-node/node-arm64" "$APP/Contents/Resources/runtime/node"
 chmod +x "$APP/Contents/Resources/runtime/node"
 
-for item in src public test package.json package-lock.json node_modules; do
-  cp -R "$ROOT_DIR/$item" "$APP/Contents/Resources/engine/$item"
-done
+node "$ROOT_DIR/script/stage-engine.mjs" "$APP/Contents/Resources/engine"
+(cd "$APP/Contents/Resources/engine" && npm ci --include=optional --ignore-scripts --no-audit --no-fund --bin-links=false && node -e "require('playwright');require('playwright-core')")
 
 COMMIT_SHA="$(git -C "$ROOT_DIR" rev-parse --short HEAD 2>/dev/null || echo unknown)"
 /usr/libexec/PlistBuddy -c "Add :RaveBSDSourceCommit string $COMMIT_SHA" "$APP/Contents/Info.plist" 2>/dev/null \

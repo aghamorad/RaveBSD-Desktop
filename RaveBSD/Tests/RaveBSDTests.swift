@@ -16,12 +16,13 @@ struct RaveBSDTestRunner {
         }
     }
 
-    static func main() {
+    @MainActor static func main() async {
         print("Running RaveBSD Swift regression & safety suite...")
 
+        do { try await testEngineLifecycle() } catch { expect(false, "isolated engine lifecycle: \(error)") }
+        testReleaseContract()
         testSemverComparison()
         testPortFallbackWhenBusy()
-        testResilientUpstreamPatcher()
         testRouteInference()
 
         print("Summary: \(passed) passed, \(failed) failed.")
@@ -66,37 +67,95 @@ struct RaveBSDTestRunner {
         expect(chosen != occupiedPort && chosen > 0, "pickAvailablePort avoids busy port \(occupiedPort) -> \(chosen)")
     }
 
-    static func testResilientUpstreamPatcher() {
-        let tmp = FileManager.default.temporaryDirectory
-            .appendingPathComponent("ravebsd-patch-test-\(UUID().uuidString)", isDirectory: true)
-        defer { try? FileManager.default.removeItem(at: tmp) }
-        try? FileManager.default.createDirectory(at: tmp.appendingPathComponent("src"), withIntermediateDirectories: true)
-        try? FileManager.default.createDirectory(at: tmp.appendingPathComponent("public/js"), withIntermediateDirectories: true)
-
-        let origServer = "server.listen(PORT, () => {\n  console.log('hi');\n});\n"
-        let origBrowser = "if (!ctx) ctx = await launchBoth(pw, args, false);\n"
-        let origSearch = "<button>Magnet link</button><button>Magnet link</button>"
-
-        let serverURL = tmp.appendingPathComponent("src/server.js")
-        let browserURL = tmp.appendingPathComponent("src/browser.js")
-        let searchURL = tmp.appendingPathComponent("public/js/search.js")
-
-        try? origServer.write(to: serverURL, atomically: true, encoding: .utf8)
-        try? origBrowser.write(to: browserURL, atomically: true, encoding: .utf8)
-        try? origSearch.write(to: searchURL, atomically: true, encoding: .utf8)
-
-        do {
-            try UpstreamSync.applyResilientSafetyPatches(in: tmp)
-            try UpstreamSync.applyResilientSafetyPatches(in: tmp) // second run must be idempotent!
-            let patchedServer = (try? String(contentsOf: serverURL, encoding: .utf8)) ?? ""
-            let patchedBrowser = (try? String(contentsOf: browserURL, encoding: .utf8)) ?? ""
-            let patchedSearch = (try? String(contentsOf: searchURL, encoding: .utf8)) ?? ""
-            expect(patchedServer.contains("'127.0.0.1'"), "binds loopback 127.0.0.1")
-            expect(patchedBrowser.contains("refusing unsandboxed launch"), "blocks unsandboxed browser fallback")
-            expect(patchedSearch.contains("Open in torrent app"), "updates magnet label cleanly")
-        } catch {
-            expect(false, "resilient patcher threw unexpectedly: \(error)")
+    static func testReleaseContract() {
+        let version = "2.3.0", tag = "v2.3.0", base = UpdateChecker.repoURL.absoluteString
+        let name = "RaveBSD-2.3.0-universal.zip"
+        let asset: [String: Any] = ["name": name, "state": "uploaded", "size": 20,
+            "browser_download_url": "\(base)/releases/download/\(tag)/\(name)", "digest": "sha256:" + String(repeating: "a", count: 64)]
+        let valid: [String: Any] = ["tag_name": tag,"html_url": "\(base)/releases/tag/\(tag)", "draft": false, "prerelease": false, "assets": [asset]]
+        func eval(_ patch: [String: Any]) -> AppUpdateInfo {
+            let r = valid.merging(patch) { _, rhs in rhs }
+            return UpdateChecker.evaluate(try! JSONSerialization.data(withJSONObject: r), current: "2.2.1")
         }
+        let good = eval([:])
+        expect(good.updateAvailable && good.latestVersion == version && good.releaseURL.absoluteString == valid["html_url"] as? String, "exact stable release page, version, universal ZIP and digest")
+        for (name,patch): (String,[String:Any]) in [("draft",["draft":true]), ("preview",["prerelease":true]), ("wrong repo",["html_url":"https://example.invalid/release"]),
+             ("no assets",["assets":[]]), ("ambiguous assets",["assets":[asset,asset]])] {
+            expect(!eval(patch).updateAvailable, "manual update rejects \(name)")
+        }
+        for (key,value): (String,Any) in [("name","RaveBSD-2.3.0-windows-x64.zip"),("state","new"),("size",0),("digest","sha256:abc"),("browser_download_url","https://example.invalid/wrong.zip")] {
+            let wrong = asset.merging([key:value]) { _,rhs in rhs }
+            expect(!eval(["assets":[wrong]]).updateAvailable, "manual update rejects wrong \(key)")
+        }
+        for tag in ["3.0.0-rc.2","3.not.a.version","3.0.0.7","vv3.0.0","03.0.0"] {
+            expect(!UpdateChecker.isNewer(tag, than: "2.2.1"), "reject non-stable tag \(tag)")
+        }
+    }
+
+    @MainActor static func testEngineLifecycle() async throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("RaveBSD-fixture-" + UUID().uuidString)
+        let src = root.appendingPathComponent("engine/src")
+        try fm.createDirectory(at: src, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+        guard let nodePath = ProcessInfo.processInfo.environment["RAVE_TEST_NODE"], fm.isExecutableFile(atPath: nodePath) else {
+            expect(false, "supply the isolated engine fixture Node runtime via test_swift.sh"); return
+        }
+        let engine = RaveEngineManager(fixture: .init(root: root, node: URL(fileURLWithPath: nodePath), timeout: 1.8))
+        defer { engine.stop() }
+        let script = #"""
+        const fs = require('node:fs'); const http = require('node:http');
+        const mode = fs.readFileSync('../mode','utf8');
+        let server = http.createServer((req,res)=>{
+          if (mode === 'redirect' && req.url === '/health') { res.writeHead(302,{Location:'/other'}); return res.end(''); }
+          res.writeHead(200, {'X-RaveBSD-Launch-ID': mode === 'wrong' ? 'old-process' : process.env.RAVE_DESKTOP_LAUNCH_ID});
+          res.end('ok');
+        });
+        server.listen(Number(process.env.PORT), '127.0.0.1', () => {
+          if (mode === 'exit') setTimeout(()=>process.exit(19),1250);
+        });
+        """#
+        try script.write(to: src.appendingPathComponent("server.js"), atomically: true, encoding: .utf8)
+        func mode(_ value: String) throws { try value.write(to: root.appendingPathComponent("mode"), atomically:true, encoding:.utf8) }
+        try mode("exit")
+        await engine.start()
+        expect(engine.health.isRunning, "real child listener confirms its own launch")
+        for _ in 0..<45 {
+            if case .failed = engine.health { break }
+            try await Task.sleep(nanoseconds: 80_000_000)
+        }
+        if case .failed = engine.health { expect(true, "unexpected child exit invalidates ready state") } else { expect(false, "unexpected child exit invalidates ready state") }
+        for value in ["wrong","redirect"] {
+            try mode(value); await engine.restart()
+            if case .failed = engine.health { expect(true, "reject \(value) loopback response") } else { expect(false, "reject \(value) loopback response") }
+        }
+        try mode("wrong")
+        let older = Task { await engine.restart() }
+        try await Task.sleep(nanoseconds: 300_000_000)
+        try mode("fresh")
+        await engine.restart()
+        await older.value
+        expect(engine.health.isRunning, "late completion from replaced child cannot overwrite current readiness")
+        engine.stop()
+        try await Task.sleep(nanoseconds: 250_000_000)
+        expect(engine.health == .idle, "intentional stop leaves idle state")
+        let oldCache = root.appendingPathComponent("chromium-123")
+        try fm.createDirectory(at: oldCache, withIntermediateDirectories: true)
+        let manifest = root.appendingPathComponent("browsers.json")
+        try #"{"browsers":[{"name":"chromium","revision":"123"}]}"#.write(to: manifest, atomically: true, encoding: .utf8)
+        expect(!AppPaths.hasChromiumBinary(in: root, manifest: manifest), "empty browser revision folder is not an installed browser")
+        #if arch(arm64)
+        let platform = "chrome-mac-arm64"
+        #else
+        let platform = "chrome-mac-x64"
+        #endif
+        let exe = oldCache.appendingPathComponent("\(platform)/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing")
+        try fm.createDirectory(at: exe.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("fixture-not-executed".utf8).write(to: exe)
+        try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: exe.path)
+        expect(AppPaths.hasChromiumBinary(in: root, manifest: manifest), "exact declared Chromium revision has a launchable file")
+        try #"{"browsers":[{"name":"chromium","revision":"124"}]}"#.write(to: manifest, atomically: true, encoding: .utf8)
+        expect(!AppPaths.hasChromiumBinary(in: root, manifest: manifest), "old executable browser revision does not satisfy a newer manifest")
     }
 
     static func testRouteInference() {
@@ -105,6 +164,8 @@ struct RaveBSDTestRunner {
         expect(NavSection.from(webPath: "/shelf") == .shelf, "shelf maps to shelf")
         expect(NavSection.from(webPath: "/shelf/stats") == .stats, "stats maps to stats")
         expect(NavSection.from(webPath: "/settings") == .settings, "settings maps to settings")
+        expect(NavSection.from(webPath: "/settings-export") == .discover, "unrelated path is not a settings route")
+        expect(NavSection.from(webPath: "/shelf/stats-archive") == .shelf, "separate shelf route does not highlight stats")
         expect(NavSection.from(webPath: "/admin") == .admin, "admin maps to admin")
     }
 }

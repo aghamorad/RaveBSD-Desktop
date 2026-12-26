@@ -47,6 +47,7 @@ enum AppPaths {
            FileManager.default.fileExists(atPath: res.appendingPathComponent("src/server.js").path) {
             return res
         }
+        guard Bundle.main.bundleURL.pathExtension.lowercased() != "app" else { return nil }
         // Development checkout fallback when running raw binary from source tree
         let dev = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
         if FileManager.default.fileExists(atPath: dev.appendingPathComponent("src/server.js").path) {
@@ -69,6 +70,7 @@ enum AppPaths {
         if let bundled = bundledNodeExecutable {
             return bundled
         }
+        guard Bundle.main.bundleURL.pathExtension.lowercased() != "app" else { return nil }
         let home = FileManager.default.homeDirectoryForCurrentUser
         let candidates: [URL] = [
             URL(fileURLWithPath: "/opt/homebrew/bin/node"),
@@ -96,11 +98,21 @@ enum AppPaths {
         appSupportRoot.appendingPathComponent("browser", isDirectory: true)
     }
 
-    static func hasChromiumBinary(in dir: URL) -> Bool {
-        guard let entries = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else {
-            return false
-        }
-        return entries.contains { $0.lastPathComponent.hasPrefix("chromium-") }
+    static func hasChromiumBinary(in dir: URL, manifest: URL? = nil) -> Bool {
+        guard let source = manifest ?? bundledEngineDir?.appendingPathComponent("node_modules/playwright-core/browsers.json"),
+              let data = try? Data(contentsOf: source),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let list = obj["browsers"] as? [[String: Any]],
+              let revision = list.first(where: { $0["name"] as? String == "chromium" })?["revision"] as? String,
+              !revision.isEmpty, revision.utf8.allSatisfy({ (48...57).contains($0) }) else { return false }
+        #if arch(arm64)
+        let platform = "chrome-mac-arm64"
+        #else
+        let platform = "chrome-mac-x64"
+        #endif
+        let exe = dir.appendingPathComponent("chromium-\(revision)/\(platform)/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing")
+        return (try? exe.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true
+            && FileManager.default.isExecutableFile(atPath: exe.path)
     }
 
     /// Ensures persistent local folders exist.

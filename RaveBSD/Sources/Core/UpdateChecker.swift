@@ -10,90 +10,89 @@ struct AppUpdateInfo: Sendable {
 
 enum UpdateChecker {
     static let repoURL = URL(string: "https://github.com/aghamorad/RaveBSD-Desktop")!
-    static let releasesURL = URL(string: "https://github.com/aghamorad/RaveBSD-Desktop/releases/latest")!
+    static let releasesURL = repoURL.appendingPathComponent("releases/latest")
+    private static let api = URL(string: "https://api.github.com/repos/aghamorad/RaveBSD-Desktop/releases/latest")!
 
     static var currentVersion: String {
         (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "2.2.1"
     }
 
-    static func check() async -> AppUpdateInfo {
-        let current = currentVersion
-        guard let apiURL = URL(string: "https://api.github.com/repos/aghamorad/RaveBSD-Desktop/releases/latest") else {
-            return AppUpdateInfo(updateAvailable: false, currentVersion: current, latestVersion: current,
-                                 releaseURL: releasesURL, summary: "Running RaveBSD v\(current).")
-        }
-
-        var req = URLRequest(url: apiURL, timeoutInterval: 10)
-        req.setValue("RaveBSD/\(current)", forHTTPHeaderField: "User-Agent")
-        req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
-
-        do {
-            let (data, resp) = try await URLSession.shared.data(for: req)
-            guard let http = resp as? HTTPURLResponse, http.statusCode == 200,
-                  let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-                if let fb = await checkViaRedirect(current: current) { return fb }
-                return AppUpdateInfo(updateAvailable: false, currentVersion: current, latestVersion: current,
-                                     releaseURL: releasesURL, summary: "Could not check GitHub right now (v\(current)).")
-            }
-
-            let rawTag = (obj["tag_name"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            let latest = rawTag.hasPrefix("v") || rawTag.hasPrefix("V") ? String(rawTag.dropFirst()) : rawTag
-            let html = (obj["html_url"] as? String).flatMap(URL.init(string:)) ?? releasesURL
-            let name = (obj["name"] as? String) ?? "RaveBSD v\(latest) is ready."
-
-            if !latest.isEmpty && isNewer(latest, than: current) {
-                return AppUpdateInfo(updateAvailable: true, currentVersion: current, latestVersion: latest,
-                                     releaseURL: html, summary: name)
-            }
-            return AppUpdateInfo(updateAvailable: false, currentVersion: current, latestVersion: current,
-                                 releaseURL: html, summary: "You are running the latest version (v\(current)).")
-        } catch {
-            if let fb = await checkViaRedirect(current: current) { return fb }
-            return AppUpdateInfo(updateAvailable: false, currentVersion: current, latestVersion: current,
-                                 releaseURL: releasesURL, summary: "Could not reach GitHub right now (v\(current)).")
-        }
+    private struct Release: Decodable {
+        let tag_name: String, html_url: String, draft: Bool, prerelease: Bool, assets: [Asset]
+    }
+    private struct Asset: Decodable {
+        let name: String, state: String, browser_download_url: String
+        let size: Int
+        let digest: String?
     }
 
-    /// Zero-API-quota fallback when `api.github.com` returns HTTP 403/429.
-    private static func checkViaRedirect(current: String) async -> AppUpdateInfo? {
-        var headReq = URLRequest(url: releasesURL, timeoutInterval: 10)
-        headReq.httpMethod = "HEAD"
-        headReq.setValue("RaveBSD/\(current)", forHTTPHeaderField: "User-Agent")
-        guard let (_, resp) = try? await URLSession.shared.data(for: headReq),
-              let http = resp as? HTTPURLResponse, (200...399).contains(http.statusCode),
-              let finalURL = http.url else { return nil }
-        let comps = finalURL.pathComponents
-        guard let idx = comps.firstIndex(of: "tag"), idx + 1 < comps.count else { return nil }
-        let rawTag = comps[idx + 1]
-        let latest = rawTag.hasPrefix("v") || rawTag.hasPrefix("V") ? String(rawTag.dropFirst()) : rawTag
-        guard !latest.isEmpty else { return nil }
-        if isNewer(latest, than: current) {
-            return AppUpdateInfo(updateAvailable: true, currentVersion: current, latestVersion: latest,
-                                 releaseURL: finalURL, summary: "RaveBSD v\(latest) is ready.")
+    static func check() async -> AppUpdateInfo {
+        let current = currentVersion
+        var req = URLRequest(url: api, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
+        req.setValue("RaveBSD/\(current)", forHTTPHeaderField: "User-Agent")
+        req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        let session = URLSession(configuration: .ephemeral, delegate: NoRedirect(), delegateQueue: nil)
+        defer { session.invalidateAndCancel() }
+        if let (bytes, response) = try? await session.data(for: req),
+           let http = response as? HTTPURLResponse, http.statusCode == 200, http.url == api {
+            return evaluate(bytes, current: current)
         }
-        return AppUpdateInfo(updateAvailable: false, currentVersion: current, latestVersion: current,
-                             releaseURL: finalURL, summary: "You are running the latest version (v\(current)).")
+        // A redirect or a release tag alone does not establish a shippable Mac asset.
+        return unavailable(current)
+    }
+
+    static func evaluate(_ data: Data, current: String) -> AppUpdateInfo {
+        guard let r = try? JSONDecoder().decode(Release.self, from: data),
+              !r.draft, !r.prerelease, r.tag_name.hasPrefix("v"),
+              versionParts(current) != nil else { return unavailable(current) }
+        let version = String(r.tag_name.dropFirst())
+        guard versionParts(version) != nil else { return unavailable(current) }
+        let page = repoURL.appendingPathComponent("releases/tag/\(r.tag_name)")
+        guard page.absoluteString == r.html_url else { return unavailable(current) }
+        guard isNewer(version, than: current) else {
+            return AppUpdateInfo(updateAvailable: false, currentVersion: current, latestVersion: version,
+                                 releaseURL: page, summary: "No newer stable release (installed v\(current)).")
+        }
+        // This is a manual download. Never install an archive or imply that local bytes were hashed.
+        let name = "RaveBSD-\(version)-universal.zip"
+        let exactURL = repoURL.appendingPathComponent("releases/download/\(r.tag_name)/\(name)")
+        let assets = r.assets.filter { $0.name == name }
+        guard assets.count == 1, let a = assets.first, a.state == "uploaded", a.size > 0,
+              a.browser_download_url == exactURL.absoluteString,
+              let hash = a.digest, hash.count == 71, hash.hasPrefix("sha256:"),
+              hash.dropFirst(7).utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else {
+            return unavailable(current)
+        }
+        return AppUpdateInfo(updateAvailable: true, currentVersion: current, latestVersion: version,
+                             releaseURL: page, summary: "Universal macOS ZIP listed for v\(version).")
+    }
+
+    private static func unavailable(_ current: String) -> AppUpdateInfo {
+        AppUpdateInfo(updateAvailable: false, currentVersion: current, latestVersion: current,
+                      releaseURL: releasesURL, summary: "Could not verify a stable Mac release. Your installed app was not changed.")
     }
 
     static func isNewer(_ candidate: String, than current: String) -> Bool {
-        let a = parseSemver(candidate)
-        let b = parseSemver(current)
-        for i in 0..<3 {
-            if a[i] > b[i] { return true }
-            if a[i] < b[i] { return false }
-        }
-        return false
+        let raw = candidate.hasPrefix("v") ? String(candidate.dropFirst()) : candidate
+        guard let a = versionParts(raw), let b = versionParts(current) else { return false }
+        return b.lexicographicallyPrecedes(a)
     }
 
-    private static func parseSemver(_ raw: String) -> [Int] {
-        let stripped = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            .trimmingCharacters(in: CharacterSet(charactersIn: "vV"))
-            .split(separator: "-", maxSplits: 1).first.map(String.init) ?? ""
-        let parts = stripped.split(separator: ".").compactMap { Int($0) }
-        return [
-            parts.indices.contains(0) ? parts[0] : 0,
-            parts.indices.contains(1) ? parts[1] : 0,
-            parts.indices.contains(2) ? parts[2] : 0,
-        ]
+    private static func versionParts(_ s: String) -> [Int]? {
+        let parts = s.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 3 else { return nil }
+        var result: [Int] = []
+        for p in parts {
+            guard !p.isEmpty, (p.count == 1 || p.first != "0"), p.utf8.allSatisfy({ (48...57).contains($0) }),
+                  let n = Int(p) else { return nil }
+            result.append(n)
+        }
+        return result
     }
+}
+
+final class NoRedirect: NSObject, URLSessionTaskDelegate {
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
+                    completionHandler: @escaping (URLRequest?) -> Void) { completionHandler(nil) }
 }

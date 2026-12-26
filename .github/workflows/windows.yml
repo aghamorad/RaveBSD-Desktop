@@ -51,6 +51,10 @@ jobs:
           if (-not $release.isDraft -or $release.targetCommitish -cne $actual) { throw 'Draft target does not match the built source.' }
           $asset = "Distribution/RaveBSD-$($env:DRAFT_TAG.Substring(1))-windows-x64.zip"
           if (-not (Test-Path $asset)) { throw 'Release version does not match compiled ZIP.' }
-          Get-FileHash $asset -Algorithm SHA256
+          $receipt = "$asset.smoke.sha256"
+          $hash = (Get-FileHash $asset -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ((Get-Content -LiteralPath $receipt -Raw).Trim() -cne "$hash  $([IO.Path]::GetFileName($asset))") {
+            throw 'Tested ZIP and upload candidate differ.'
+          }
           gh release upload $env:DRAFT_TAG $asset --repo $env:GITHUB_REPOSITORY
           if ($LASTEXITCODE -ne 0) { throw 'Release upload failed.' }

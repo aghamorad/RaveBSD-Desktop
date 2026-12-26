@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Builds universal (arm64 + x86_64) and arm64 shippable RaveBSD.app bundles
 # with embedded standalone Node.js v24 and verified book search engine, plus
-# SHA256SUMS.txt for 1-click in-app self-updates.
+# SHA256SUMS.txt for checking manual downloads.
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -22,23 +22,23 @@ if [[ ! -x "$SWIFTC" || ! -d "$SDK" ]]; then
   exit 1
 fi
 
-bash "$ROOT_DIR/script/fetch_node.sh"
 
-# Ensure node_modules exists for engine bundling
-if [[ ! -d "$ROOT_DIR/node_modules" ]]; then
-  echo "node_modules missing; installing optional playwright dependency..."
-  (cd "$ROOT_DIR" && npm ci --ignore-scripts)
+# Never empty Distribution: it may already hold a reviewed Windows ZIP or earlier release.
+# Build into a private sibling, then expose the complete set with one directory rename.
+mkdir -p "$DIST_DIR"
+FINAL_DIR="$DIST_DIR/mac-$VERSION"
+if [[ -e "$FINAL_DIR" || -L "$FINAL_DIR" ]]; then
+  echo "Refusing to overwrite an existing Mac candidate: $FINAL_DIR" >&2; exit 1
 fi
-
+WORK_ROOT="$(mktemp -d "$DIST_DIR/.ravebsd-stage.XXXXXX")"
+cleanup() { rm -rf "$WORK_ROOT"; }
+trap cleanup EXIT
+DIST_DIR="$WORK_ROOT/finished"
+mkdir "$DIST_DIR"
 UNIVERSAL_APP="$DIST_DIR/RaveBSD.app"
 ARM_APP="$DIST_DIR/RaveBSD-arm64.app"
 
-rm -rf "$DIST_DIR"
-mkdir -p "$DIST_DIR"
-
-WORK_ROOT="$(mktemp -d /private/tmp/ravebsd-release.XXXXXX)"
-cleanup() { rm -rf "$WORK_ROOT"; }
-trap cleanup EXIT
+bash "$ROOT_DIR/script/fetch_node.sh"
 
 SOURCES=(
   "$ROOT_DIR/RaveBSD/Sources/Models.swift"
@@ -74,9 +74,7 @@ stage_app() {
   cp "$node_bin" "$dest/Contents/Resources/runtime/node"
   chmod +x "$dest/Contents/Resources/runtime/node"
 
-  for item in src public test package.json package-lock.json node_modules; do
-    cp -R "$ROOT_DIR/$item" "$dest/Contents/Resources/engine/$item"
-  done
+  ditto "$WORK_ROOT/engine" "$dest/Contents/Resources/engine"
 
   local commit_sha
   commit_sha="$(git -C "$ROOT_DIR" rev-parse --short HEAD 2>/dev/null || echo unknown)"
@@ -92,6 +90,9 @@ stage_app() {
   codesign --force --deep --sign - "$dest" >/dev/null 2>&1
 }
 
+mkdir "$WORK_ROOT/engine"
+node "$ROOT_DIR/script/stage-engine.mjs" "$WORK_ROOT/engine"
+(cd "$WORK_ROOT/engine" && npm ci --include=optional --ignore-scripts --no-audit --no-fund --bin-links=false && node -e "require('playwright');require('playwright-core')")
 build_slice arm64 "$WORK_ROOT/RaveBSD-arm64"
 build_slice x86_64 "$WORK_ROOT/RaveBSD-x86_64"
 
@@ -115,6 +116,14 @@ stage_app "$ARM_APP" "$WORK_ROOT/RaveBSD-arm64" "$ROOT_DIR/vendor-node/node-arm6
 )
 
 echo
-echo "Packaged RaveBSD $VERSION:"
-ls -lh "$DIST_DIR"
-cat "$DIST_DIR/SHA256SUMS.txt"
+# RENAME_EXCL makes the checked whole-directory publish atomic and no-replace.
+python3 - "$DIST_DIR" "$FINAL_DIR" <<'PYCODE'
+import ctypes, os, sys
+lib = ctypes.CDLL(None, use_errno=True)
+if lib.renamex_np(os.fsencode(sys.argv[1]), os.fsencode(sys.argv[2]), 4) != 0:
+    raise OSError(ctypes.get_errno(), "Cannot expose completed release without replacing an existing candidate")
+PYCODE
+test ! -e "$DIST_DIR" || { echo "Candidate destination changed. Existing files preserved." >&2; exit 1; }
+echo "Packaged RaveBSD $VERSION: $FINAL_DIR"
+ls -lh "$FINAL_DIR"
+cat "$FINAL_DIR/SHA256SUMS.txt"

@@ -101,6 +101,8 @@ final class AppState: ObservableObject {
             showUpdateAlert = true
             banner = nil
         } else {
+            pendingUpdate = nil
+            showUpdateAlert = false
             banner = info.summary
         }
     }

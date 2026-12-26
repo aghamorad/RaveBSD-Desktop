@@ -15,9 +15,16 @@ final class RaveEngineManager: ObservableObject {
 
     private var process: Process?
     private var outputPipe: Pipe?
-    private var startupTask: Task<Void, Never>?
-    private var intentionalStop = false
-    private var fallbackAttempted = false
+    private var generation = UUID()
+    private let fixture: Fixture?
+    // Explicit isolated paths for offline lifecycle tests; no preferences or environment override.
+    struct Fixture {
+        let root: URL
+        let node: URL
+        let timeout: Double
+        var engine: URL { root.appendingPathComponent("engine") }
+    }
+    init(fixture: Fixture? = nil) { self.fixture = fixture }
 
     var baseURL: URL? {
         guard case .running(let p) = health else { return nil }
@@ -25,110 +32,63 @@ final class RaveEngineManager: ObservableObject {
     }
 
     func start() async {
-        startupTask?.cancel()
-        fallbackAttempted = false
-        await bootEngine(preferOverlay: true)
+        await bootEngine()
     }
 
-    func restart() async {
-        startupTask?.cancel()
-        terminateProcessOnly()
-        fallbackAttempted = false
-        await bootEngine(preferOverlay: true)
-    }
+    func restart() async { await bootEngine() }
 
     func restoreBundledAndRestart() async {
-        startupTask?.cancel()
-        terminateProcessOnly()
-        fallbackAttempted = true
-        Self.trashOverlayDirectory()
-        recoveryNote = "Restored the built-in verified engine."
-        await bootEngine(preferOverlay: false)
+        recoveryNote = "Restarted the built-in engine. Existing library and older engine files were left untouched."
+        await bootEngine()
     }
 
     func stop() {
-        intentionalStop = true
-        startupTask?.cancel()
+        generation = UUID()
         terminateProcessOnly()
         health = .idle
     }
 
-    // MARK: - Boot & Self-Healing
-
-    private func bootEngine(preferOverlay: Bool) async {
-        AppPaths.preparePersistentDirectories()
-        intentionalStop = false
+    private func bootEngine() async {
+        let id = UUID()
+        generation = id
+        terminateProcessOnly()
+        if fixture == nil { AppPaths.preparePersistentDirectories() }
         health = .starting
-
-        guard let nodeURL = AppPaths.resolveNodeExecutable() else {
-            health = .failed("Node.js runtime was not found inside the app or system PATH.")
-            appendLog("[error] No Node.js executable found.")
+        guard let nodeURL = fixture?.node ?? AppPaths.resolveNodeExecutable(),
+              let engineDir = fixture?.engine ?? AppPaths.bundledEngineDir else {
+            health = .failed("The bundled engine or Node runtime is missing. Reinstall the complete app.")
             return
         }
         activeNodePath = nodeURL.path
         if activeNodeVersion.isEmpty {
-            if let ver = try? await ProcessRunner.run(nodeURL.path, ["--version"], timeout: 4), ver.exitCode == 0 {
-                activeNodeVersion = ver.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-            }
+            let ver = try? await ProcessRunner.run(nodeURL.path, ["--version"], timeout: 4)
+            guard generation == id else { return }
+            if let ver, ver.exitCode == 0 { activeNodeVersion = ver.stdout.trimmingCharacters(in: .whitespacesAndNewlines) }
         }
-
-        let selection = selectEngineDirectory(preferOverlay: preferOverlay)
-        guard let engineDir = selection.dir else {
-            health = .failed("Built-in RaveBSD engine files are missing from the app bundle.")
-            appendLog("[error] Missing engine/src/server.js in bundle.")
-            return
-        }
-
-        origin = selection.origin
+        guard !Task.isCancelled else { stop(); return }
+        origin = .bundled
         activeEngineDir = engineDir
-        activeEngineCommit = selection.commit
-
-        let chosenPort = Self.pickAvailablePort(preferred: 18765)
+        activeEngineCommit = AppPaths.bundledEngineCommit()
+        let chosenPort = Self.pickAvailablePort(preferred: fixture == nil ? 18765 : (Self.findEphemeralLoopbackPort() ?? 18765))
         port = chosenPort
-
         do {
-            try launchProcess(nodeURL: nodeURL, engineDir: engineDir, port: chosenPort)
+            try launchProcess(nodeURL: nodeURL, engineDir: engineDir, port: chosenPort, id: id)
         } catch {
-            appendLog("[error] Spawn failed: \(error.localizedDescription)")
-            if origin == .upstreamOverlay && !fallbackAttempted {
-                await fallbackToBundled(reason: "Updated engine failed to spawn")
-                return
-            }
             health = .failed(error.localizedDescription)
             return
         }
-
-        let booted = await waitForHealth(port: chosenPort, timeoutSeconds: 12)
-        if booted {
+        let booted = await waitForHealth(port: chosenPort, id: id, timeoutSeconds: fixture?.timeout ?? 12)
+        guard generation == id else { return }
+        if booted, process?.isRunning == true {
             health = .running(port: chosenPort)
-            appendLog("[ready] RaveBSD listening on http://127.0.0.1:\(chosenPort) (\(origin.rawValue))")
-        } else if origin == .upstreamOverlay && !fallbackAttempted {
-            await fallbackToBundled(reason: "Updated engine did not answer health check")
-        } else if case .recovering = health {
-            // Recovery already triggered
+            appendLog("[ready] RaveBSD listening on local port \(chosenPort).")
         } else {
-            health = .failed("Engine did not become ready within 12 seconds.")
+            terminateProcessOnly()
+            if health == .starting { health = .failed("The local engine did not confirm startup. Click Restart Engine to try again.") }
         }
     }
 
-    private func fallbackToBundled(reason: String) async {
-        fallbackAttempted = true
-        appendLog("[recover] \(reason); switching to built-in verified engine.")
-        health = .recovering("Switching to built-in verified engine…")
-        recoveryNote = "\(reason). RaveBSD automatically switched back to its verified built-in engine so your library stays available."
-        terminateProcessOnly()
-        Self.trashOverlayDirectory()
-        await bootEngine(preferOverlay: false)
-    }
-
-    private func selectEngineDirectory(preferOverlay: Bool) -> (dir: URL?, origin: EngineOrigin, commit: String) {
-        // Preserve any old overlay on disk, but this release runs only its reviewed engine.
-        return (AppPaths.bundledEngineDir, .bundled, AppPaths.bundledEngineCommit())
-    }
-
-    private func launchProcess(nodeURL: URL, engineDir: URL, port: Int) throws {
-        terminateProcessOnly()
-
+    private func launchProcess(nodeURL: URL, engineDir: URL, port: Int, id: UUID) throws {
         let task = Process()
         task.executableURL = nodeURL
         task.arguments = ["src/server.js"]
@@ -137,11 +97,15 @@ final class RaveEngineManager: ObservableObject {
         var env = ProcessInfo.processInfo.environment
         let basePath = env["PATH"] ?? "/usr/bin:/bin"
         env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/sbin:/sbin:\(basePath)"
+        env["RAVE_DESKTOP_LAUNCH_ID"] = id.uuidString
+        env["PUBLIC_INSTANCE"] = ""
+        env["ALLOWED_HOSTS"] = ""
+        env["TRUST_PROXY"] = ""
         env["PORT"] = "\(port)"
-        env["DATA_DIR"] = AppPaths.dataDir.path
-        env["BOOKS_DIR"] = AppPaths.ebooksDir.path
-        env["AUDIOBOOKS_DIR"] = AppPaths.audiobooksDir.path
-        env["PLAYWRIGHT_BROWSERS_PATH"] = AppPaths.resolveBrowserPath().path
+        env["DATA_DIR"] = (fixture?.root.appendingPathComponent("runtime-data") ?? AppPaths.dataDir).path
+        env["BOOKS_DIR"] = (fixture?.root.appendingPathComponent("books") ?? AppPaths.ebooksDir).path
+        env["AUDIOBOOKS_DIR"] = (fixture?.root.appendingPathComponent("audio") ?? AppPaths.audiobooksDir).path
+        env["PLAYWRIGHT_BROWSERS_PATH"] = (fixture?.root.appendingPathComponent("browser") ?? AppPaths.resolveBrowserPath()).path
         if !activeEngineCommit.isEmpty {
             env["BUILD_ID"] = activeEngineCommit
         }
@@ -152,7 +116,7 @@ final class RaveEngineManager: ObservableObject {
         task.standardError = pipe
         task.standardInput = FileHandle.nullDevice
 
-        let logURL = AppPaths.engineLogURL
+        let logURL = fixture?.root.appendingPathComponent("engine.log") ?? AppPaths.engineLogURL
         FileManager.default.createFile(atPath: logURL.path, contents: nil)
 
         pipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
@@ -164,7 +128,7 @@ final class RaveEngineManager: ObservableObject {
                 try? fh.close()
             }
             Task { @MainActor [weak self] in
-                guard let self else { return }
+                guard let self, self.generation == id else { return }
                 for line in chunk.split(whereSeparator: \.isNewline) {
                     self.appendLog(String(line))
                 }
@@ -174,15 +138,10 @@ final class RaveEngineManager: ObservableObject {
         task.terminationHandler = { [weak self] finished in
             let code = finished.terminationStatus
             Task { @MainActor [weak self] in
-                guard let self else { return }
+                guard let self, self.generation == id, self.process === finished else { return }
                 self.outputPipe?.fileHandleForReading.readabilityHandler = nil
-                guard !self.intentionalStop else { return }
                 self.appendLog("[exit] Engine exited with code \(code)")
-                if self.origin == .upstreamOverlay && !self.fallbackAttempted {
-                    await self.fallbackToBundled(reason: "Updated engine exited unexpectedly (\(code))")
-                } else if self.health.isRunning {
-                    self.health = .failed("The book engine stopped unexpectedly (code \(code)). Click Restart Engine to start it again.")
-                }
+                self.health = .failed("The book engine stopped (code \(code)). Click Restart Engine to start it again.")
             }
         }
 
@@ -192,7 +151,6 @@ final class RaveEngineManager: ObservableObject {
     }
 
     private func terminateProcessOnly() {
-        intentionalStop = true
         outputPipe?.fileHandleForReading.readabilityHandler = nil
         outputPipe = nil
         if let p = process, p.isRunning {
@@ -208,19 +166,23 @@ final class RaveEngineManager: ObservableObject {
         process = nil
     }
 
-    private func waitForHealth(port: Int, timeoutSeconds: Double) async -> Bool {
+    private func waitForHealth(port: Int, id: UUID, timeoutSeconds: Double) async -> Bool {
         guard let url = URL(string: "http://127.0.0.1:\(port)/health") else { return false }
+        let config = URLSessionConfiguration.ephemeral
+        config.connectionProxyDictionary = [:]
+        config.urlCache = nil
+        let session = URLSession(configuration: config, delegate: NoRedirect(), delegateQueue: nil)
+        defer { session.invalidateAndCancel() }
         let deadline = Date().addingTimeInterval(timeoutSeconds)
         while Date() < deadline {
-            if Task.isCancelled { return false }
-            if let p = process, !p.isRunning { return false }
-            var req = URLRequest(url: url)
+            guard !Task.isCancelled, generation == id, process?.isRunning == true else { return false }
+            var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)
             req.timeoutInterval = 1.0
-            if let (_, resp) = try? await URLSession.shared.data(for: req),
-               let http = resp as? HTTPURLResponse, http.statusCode == 200 {
-                return true
-            }
-            try? await Task.sleep(nanoseconds: 180_000_000)
+            if let (bytes, resp) = try? await session.data(for: req),
+               let http = resp as? HTTPURLResponse, http.url == url, http.statusCode == 200,
+               http.value(forHTTPHeaderField: "X-RaveBSD-Launch-ID") == id.uuidString, bytes == Data("ok".utf8),
+               generation == id, process?.isRunning == true { return true }
+            try? await Task.sleep(nanoseconds: 100_000_000)
         }
         return false
     }
@@ -291,18 +253,4 @@ final class RaveEngineManager: ObservableObject {
         return Int(UInt16(bigEndian: addr.sin_port))
     }
 
-    static func readOverlayMetadata() -> OverlayMetadata? {
-        guard let data = try? Data(contentsOf: AppPaths.overlayMetadataURL) else { return nil }
-        return try? JSONDecoder().decode(OverlayMetadata.self, from: data)
-    }
-
-    static func trashOverlayDirectory() {
-        let fm = FileManager.default
-        if fm.fileExists(atPath: AppPaths.overlayEngineDir.path) {
-            try? fm.trashItem(at: AppPaths.overlayEngineDir, resultingItemURL: nil)
-        }
-        if fm.fileExists(atPath: AppPaths.overlayMetadataURL.path) {
-            try? fm.trashItem(at: AppPaths.overlayMetadataURL, resultingItemURL: nil)
-        }
-    }
 }

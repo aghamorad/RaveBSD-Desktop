@@ -1,12 +1,18 @@
 $ErrorActionPreference = 'Stop'
-$archive = Get-ChildItem Distribution/RaveBSD-*-windows-x64.zip | Select-Object -First 1
+Set-Location (Join-Path $PSScriptRoot '..')
+[xml]$plist = Get-Content RaveBSD/Info.plist -Raw
+$version = $plist.SelectSingleNode('//key[text()="CFBundleShortVersionString"]/following-sibling::*[1]').InnerText
+$archive = Get-Item -LiteralPath "Distribution/RaveBSD-$version-windows-x64.zip"
 if (-not $archive) { throw 'Windows release ZIP is missing.' }
 $work = Join-Path ([IO.Path]::GetTempPath()) ('RaveBSD smoke ' + [guid]::NewGuid())
 New-Item -ItemType Directory $work | Out-Null
 $process = $null
 $originalLocalData = $env:LOCALAPPDATA
 try {
-  Expand-Archive $archive.FullName -DestinationPath $work
+  $checked = Join-Path $work 'tested.zip'
+  Copy-Item -LiteralPath $archive.FullName -Destination $checked
+  $testedHash = (Get-FileHash $checked -Algorithm SHA256).Hash.ToLowerInvariant()
+  Expand-Archive $checked -DestinationPath $work
   $package = Join-Path $work RaveBSD
   $env:LOCALAPPDATA = Join-Path $work 'Fresh User Data'
   $log = Join-Path $work stdout.txt
@@ -29,6 +35,10 @@ try {
   if (-not (Test-Path (Join-Path $env:LOCALAPPDATA 'RaveBSD/runtime-data'))) {
     throw 'Packaged Windows runtime did not create its isolated data folder.'
   }
+  $receipt = "$($archive.FullName).smoke.sha256"
+  $hash = (Get-FileHash $archive.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+  if ($hash -cne $testedHash) { throw 'Windows candidate changed during smoke check.' }
+  Set-Content -Encoding ascii -LiteralPath $receipt -Value "$hash  $($archive.Name)"
   Write-Host 'PASS: extracted ZIP from a path with spaces, started .cmd with bundled node.exe, got loopback /health and home page, isolated user data.'
 } finally {
   if ($process -and -not $process.HasExited) { taskkill.exe /PID $process.Id /T /F | Out-Host }
