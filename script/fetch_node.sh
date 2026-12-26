@@ -16,7 +16,8 @@ if [[ -n "${RAVE_QA_OFFLINE_NODE_DIR:-}" ]]; then
     cp "$cache/$name" "vendor-node/$name"
   done
   (cd vendor-node && shasum -a 256 -c "$root/runtime-node-binary-sha256.txt")
-  lipo vendor-node/node-universal -verify_arch arm64 x86_64
+  archs="$(lipo -archs vendor-node/node-universal)"
+  [[ " $archs " == *" arm64 "* && " $archs " == *" x86_64 "* ]] || { echo "Missing reviewed universal slice" >&2; exit 1; }
   chmod +x vendor-node/node-*
   exit 0
 fi
