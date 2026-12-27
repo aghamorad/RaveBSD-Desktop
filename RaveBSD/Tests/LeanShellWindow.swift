@@ -11,7 +11,12 @@ import Darwin
             }
         }
         precondition(result == 0)
-        return (Double(usage.ri_user_time + usage.ri_system_time) / 1e9,
+        // rusage_info CPU fields are Mach absolute ticks, not nanoseconds.
+        var cpu = rusage()
+        precondition(getrusage(RUSAGE_SELF, &cpu) == 0)
+        let cpuSeconds = Double(cpu.ru_utime.tv_sec + cpu.ru_stime.tv_sec)
+            + Double(cpu.ru_utime.tv_usec + cpu.ru_stime.tv_usec) / 1_000_000
+        return (cpuSeconds,
                 Double(usage.ri_phys_footprint) / 1048576,
                 Double(usage.ri_lifetime_max_phys_footprint) / 1048576)
     }
