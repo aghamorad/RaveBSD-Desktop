@@ -145,27 +145,31 @@ struct HoveringGlassWindowAccessor: NSViewRepresentable {
     }
 
     final class AccessorView: NSView {
+        private weak var observedWindow: NSWindow?
         private var observers: [NSObjectProtocol] = []
 
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
             configureIfAttached()
-            DispatchQueue.main.async { [weak self] in self?.configureIfAttached() }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
-                self?.configureIfAttached()
-            }
         }
 
         deinit {
-            for token in observers {
-                NotificationCenter.default.removeObserver(token)
-            }
+            for token in observers { NotificationCenter.default.removeObserver(token) }
         }
 
         func configureIfAttached() {
+            if observedWindow === window && (window != nil || observers.isEmpty) { return }
+            for token in observers { NotificationCenter.default.removeObserver(token) }
+            observers.removeAll()
+            observedWindow = window
             guard let window else { return }
             installObservers(for: window)
             applyChrome(to: window)
+            // AppKit sometimes attaches titlebar materials one layout turn later.
+            DispatchQueue.main.async { [weak self, weak window] in
+                guard let self, let window, self.window === window else { return }
+                if let frame = window.contentView?.superview { self.clearTitlebarChrome(in: frame) }
+            }
         }
 
         private func installObservers(for window: NSWindow) {
@@ -198,7 +202,7 @@ struct HoveringGlassWindowAccessor: NSViewRepresentable {
             window.collectionBehavior.insert(.fullScreenPrimary)
             window.titlebarAppearsTransparent = true
             window.titleVisibility = .hidden
-            window.isMovableByWindowBackground = true
+            window.isMovableByWindowBackground = false
             window.isRestorable = false
             window.standardWindowButton(.zoomButton)?.isEnabled = true
             window.standardWindowButton(.zoomButton)?.isHidden = false
@@ -236,6 +240,15 @@ struct HoveringGlassWindowAccessor: NSViewRepresentable {
             }
         }
     }
+}
+
+/// Only the spare header space drags the window. Controls and WebKit keep their mouse events.
+struct HeaderDragArea: NSViewRepresentable {
+    final class Surface: NSView {
+        override func mouseDown(with event: NSEvent) { window?.performDrag(with: event) }
+    }
+    func makeNSView(context: Context) -> Surface { Surface() }
+    func updateNSView(_ nsView: Surface, context: Context) {}
 }
 
 struct BrandPrismMark: View {

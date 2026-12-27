@@ -106,6 +106,8 @@ struct RaveBSDTestRunner {
         let script = #"""
         const fs = require('node:fs'); const http = require('node:http');
         const mode = fs.readFileSync('../mode','utf8');
+        if (mode === 'stubborn') process.on('SIGTERM', () => {});
+        fs.writeFileSync('../pid', String(process.pid));
         let server = http.createServer((req,res)=>{
           if (mode === 'redirect' && req.url === '/health') { res.writeHead(302,{Location:'/other'}); return res.end(''); }
           res.writeHead(200, {'X-RaveBSD-Launch-ID': mode === 'wrong' ? 'old-process' : process.env.RAVE_DESKTOP_LAUNCH_ID});
@@ -136,9 +138,32 @@ struct RaveBSDTestRunner {
         await engine.restart()
         await older.value
         expect(engine.health.isRunning, "late completion from replaced child cannot overwrite current readiness")
+        try mode("stubborn")
+        await engine.restart()
+        expect(engine.health.isRunning, "stubborn test child ready")
+        let oldPID = Int32(try String(contentsOf: root.appendingPathComponent("pid"), encoding: .utf8))!
+        try mode("fresh")
+        let start = ProcessInfo.processInfo.systemUptime
+        let replacing = Task { @MainActor in await engine.restart() }
+        try await Task.sleep(nanoseconds: 80_000_000)
+        let heartbeat = ProcessInfo.processInfo.systemUptime - start
+        print("stubborn restart main-actor heartbeat ms: \(heartbeat * 1000)")
+        expect(heartbeat < 0.6, "UI processes a heartbeat during stubborn child retirement")
+        await replacing.value
+        expect(kill(oldPID, 0) != 0 && errno == ESRCH && engine.health.isRunning,
+               "replace only after stubborn old child exits; new launch receipt is current")
         engine.stop()
         try await Task.sleep(nanoseconds: 250_000_000)
         expect(engine.health == .idle, "intentional stop leaves idle state")
+        try mode("stubborn")
+        await engine.start()
+        let quitPID = Int32(try String(contentsOf: root.appendingPathComponent("pid"), encoding: .utf8))!
+        let quiesce = Task { @MainActor in await engine.prepareForQuit() }
+        try await Task.sleep(nanoseconds: 80_000_000)
+        await engine.restart()
+        await quiesce.value
+        expect(engine.health == .idle && kill(quitPID, 0) != 0 && errno == ESRCH,
+               "quit drains exact child and rejects a late restart while waiting")
         let oldCache = root.appendingPathComponent("chromium-123")
         try fm.createDirectory(at: oldCache, withIntermediateDirectories: true)
         let manifest = root.appendingPathComponent("browsers.json")

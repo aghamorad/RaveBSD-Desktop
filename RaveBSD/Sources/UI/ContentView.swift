@@ -270,7 +270,7 @@ struct ContentView: View {
                     .lineLimit(1)
             }
 
-            Spacer(minLength: 8)
+            HeaderDragArea().frame(minWidth: 8, maxWidth: .infinity).frame(height: 32)
 
             if let info = state.pendingUpdate, info.updateAvailable {
                 Button {

@@ -15,6 +15,8 @@ final class RaveEngineManager: ObservableObject {
 
     private var process: Process?
     private var outputPipe: Pipe?
+    private var retirement: Task<Void, Never>?
+    private var shuttingDown = false
     private var generation = UUID()
     private let fixture: Fixture?
     // Explicit isolated paths for offline lifecycle tests; no preferences or environment override.
@@ -44,14 +46,24 @@ final class RaveEngineManager: ObservableObject {
 
     func stop() {
         generation = UUID()
-        terminateProcessOnly()
+        retireCurrentProcess()
         health = .idle
     }
 
+    func prepareForQuit() async {
+        shuttingDown = true
+        stop()
+        await retirement?.value
+    }
+
     private func bootEngine() async {
+        guard !shuttingDown else { return }
         let id = UUID()
         generation = id
-        terminateProcessOnly()
+        retireCurrentProcess()
+        if let retirement { await retirement.value }
+        guard generation == id, !shuttingDown else { return }
+        retirement = nil
         if fixture == nil { AppPaths.preparePersistentDirectories() }
         health = .starting
         guard let nodeURL = fixture?.node ?? AppPaths.resolveNodeExecutable(),
@@ -83,7 +95,7 @@ final class RaveEngineManager: ObservableObject {
             health = .running(port: chosenPort)
             appendLog("[ready] RaveBSD listening on local port \(chosenPort).")
         } else {
-            terminateProcessOnly()
+            retireCurrentProcess()
             if health == .starting { health = .failed("The local engine did not confirm startup. Click Restart Engine to try again.") }
         }
     }
@@ -150,20 +162,28 @@ final class RaveEngineManager: ObservableObject {
         self.outputPipe = pipe
     }
 
-    private func terminateProcessOnly() {
+    /// Restart and quit share ownership of the same, already-launched child.
+    /// No main-thread sleep; a later generation waits for this exact retirement.
+    private func retireCurrentProcess() {
         outputPipe?.fileHandleForReading.readabilityHandler = nil
         outputPipe = nil
-        if let p = process, p.isRunning {
-            p.terminate()
-            let deadline = Date().addingTimeInterval(1.2)
-            while p.isRunning && Date() < deadline {
-                Thread.sleep(forTimeInterval: 0.05)
-            }
-            if p.isRunning {
-                kill(p.processIdentifier, SIGKILL)
+        guard let old = process else { return }
+        process = nil
+        guard old.isRunning else { return }
+        retirement = Task {
+            await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
+                DispatchQueue.global(qos: .utility).async {
+                    let escalation = DispatchWorkItem {
+                        if old.isRunning { kill(old.processIdentifier, SIGKILL) }
+                    }
+                    DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1.2, execute: escalation)
+                    if old.isRunning { old.terminate() }
+                    old.waitUntilExit()
+                    escalation.cancel()
+                    done.resume()
+                }
             }
         }
-        process = nil
     }
 
     private func waitForHealth(port: Int, id: UUID, timeoutSeconds: Double) async -> Bool {

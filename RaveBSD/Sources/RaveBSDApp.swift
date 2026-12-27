@@ -12,11 +12,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         true
     }
 
-    func applicationWillTerminate(_ notification: Notification) {
-        MainActor.assumeIsolated {
-            engineManager?.stop()
+    private var quitPending = false
+
+    @MainActor func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard let engineManager else { return .terminateNow }
+        if !quitPending {
+            quitPending = true
+            Task { @MainActor in
+                await engineManager.prepareForQuit()
+                sender.reply(toApplicationShouldTerminate: true)
+            }
         }
+        return .terminateLater
     }
+
 }
 
 @main
