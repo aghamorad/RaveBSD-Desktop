@@ -7,7 +7,7 @@
   "private": true,
   "scripts": {
     "start": "node src/server.js",
-    "test": "node test/syntax.test.mjs && node test/sources.test.mjs && node test/rename.test.mjs && node test/slum.test.mjs && node test/netguard.test.mjs && node test/zip.test.mjs && node test/persist.test.mjs && node test/torrents.test.mjs && node test/access.test.mjs && node --test test/shelf-lifecycle.test.mjs test/torrent-ownership.test.mjs test/archive-integrity.test.mjs && node --test test/desktop-release.test.mjs && node --test test/shelf-transfer-completion.test.mjs && node --test test/result-line-runtime.test.mjs",
+    "test": "node test/syntax.test.mjs && node test/sources.test.mjs && node test/rename.test.mjs && node test/slum.test.mjs && node test/netguard.test.mjs && node test/zip.test.mjs && node test/persist.test.mjs && node test/torrents.test.mjs && node test/access.test.mjs && node --test test/shelf-lifecycle.test.mjs test/torrent-ownership.test.mjs test/archive-integrity.test.mjs && node --test test/desktop-release.test.mjs && node --test test/shelf-transfer-completion.test.mjs && node --test test/result-line-runtime.test.mjs && node --test test/shelf-scan-runtime.test.mjs",
     "postinstall": "node scripts/setup-browser.mjs"
   },
   "engines": {
