@@ -382,7 +382,7 @@ async function api(req, res, url, me) {
     if ((mm = p.match(/^\/api\/jobs\/([a-f0-9]+)\/retry$/)) && m === 'POST') { try { return send(res, 200, jobs.retry(mm[1], me)); } catch (e) { return fail(res, e); } }
 
     if (p === '/api/shelf') {
-        jobs.checkMoved();
+        await jobs.checkMoved();
         const items = jobs.listShelf(me).map(i => {
             const f = jobs.fileFor(i);
             return { ...viewItem(i, me), available: !!f, saveSize: f && f.isDir ? zipSize(f.path, path.basename(f.path), f.members) : i.size };

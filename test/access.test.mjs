@@ -58,7 +58,7 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
     assert.equal(jobs.liveMarks(admin, r).onShelf, true, 'on the shelf now, whatever the cache said');
     assert.equal(jobs.liveMarks(V, r).onShelf, true, 'the visitor holds it');
     assert.equal(jobs.liveMarks(W, r).onShelf, false, 'another visitor does not');
-    fs.rmSync(file); jobs.checkMoved();
+    fs.rmSync(file); await jobs.checkMoved();
     assert.equal(jobs.onShelfFor(admin, { ...r, onShelf: true }), false, 'a moved book is not on the shelf');
     // "Remove from the server once saved" takes the empty author folder with the file, like Delete does.
     const old = path.join(settings.shelves.ebookDir, 'C', 'Gone.epub');

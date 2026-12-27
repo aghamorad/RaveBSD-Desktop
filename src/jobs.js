@@ -639,7 +639,7 @@ function finish(j, filed, note, skipped) {
         const old = shelf.items.filter(i => path.resolve(i.path) === path.resolve(filed.path));
         for (const o of old) for (const w of o.owners || []) attach(item, w.id);
         if (old.length) shelf.items = shelf.items.filter(i => !old.includes(i));
-        shelf.items.unshift(item);
+        shelf.items = [item, ...shelf.items]; // A running reachability scan owns the previous snapshot.
         if (orphan) setImmediate(() => tidy().catch(() => {}));
         shelfKeys = onShelfKeys();
         countDownload({ kind: j.kind, format: j.format, bytes: filed.size, author: j.author });
@@ -762,14 +762,44 @@ async function pruneDirs(item) {
 }
 
 // Files moved or deleted by another app: mark them "Moved" (or drop them, per the admin panel).
+let moveScan = null;
 export function checkMoved() {
-    let changed = false;
-    for (const i of shelf.items) {
-        if (i.removedAt || i.moved) continue;
-        if (!exists(i.path)) { i.moved = true; changed = true; }
+    const items = shelf.items;
+    if (moveScan) {
+        // Simultaneous reads of one shelf share the work. If the shelf was replaced, start a
+        // fresh scan *after* the old one; repeated restores must not create parallel sweeps.
+        return moveScan.items === items ? moveScan.promise : moveScan.promise.then(checkMoved);
     }
-    if (changed && !settings.shelves.keepMoved) shelf.items = shelf.items.filter(i => !i.moved);
-    if (changed) { shelfKeys = onShelfKeys(); save(); emit('shelf', {}); }
+    const scan = { items };
+    moveScan = scan;
+    scan.promise = scanMoved(items).finally(() => { moveScan = null; });
+    return scan.promise;
+}
+async function scanMoved(items) {
+    const missing = [];
+    // A libuv request per cached local path cost 5x the CPU of the original scan.
+    // Share one pass, yield before starting and between short groups. No sleep or cached existence.
+    let index = 0;
+    while (index < items.length) {
+        await new Promise(resolve => setImmediate(resolve));
+        if (shelf.items !== items) return;
+        const until = performance.now() + 2;
+        do {
+            const item = items[index++];
+            if (item.removedAt || item.moved || typeof item.path !== 'string') continue;
+            try { fs.accessSync(item.path); }
+            catch (e) {
+                if (e.code === 'ENOENT' || e.code === 'ENOTDIR') missing.push(item);
+            }
+        } while (index < items.length && performance.now() < until);
+    }
+    if (shelf.items !== items || !missing.length) return;
+    let changed = false;
+    for (const i of missing) if (!i.removedAt && !i.moved) { i.moved = true; changed = true; }
+    if (changed) {
+        if (!settings.shelves.keepMoved) shelf.items = items.filter(i => !i.moved);
+        shelfKeys = onShelfKeys(); save(); emit('shelf', {});
+    }
 }
 
 // ── Space and tidy-up ────────────────────────────────────────────────────────
@@ -819,7 +849,7 @@ export async function tidy(now = Date.now()) {
 
 setInterval(() => { checkMoved(); checkSpace(); }, 60e3).unref();
 setInterval(tidy, 3600e3).unref();
-setTimeout(() => { checkMoved(); checkSpace(); tidy(); }, 2000).unref();
+setTimeout(() => { checkSpace(); checkMoved().then(() => tidy()).catch(e => console.warn('Shelf maintenance:', e.message)); }, 2000).unref();
 
 // Sizes on the shelf per kind, for the Stats storage card.
 export function shelfBytes() {
