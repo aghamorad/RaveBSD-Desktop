@@ -659,9 +659,7 @@ const server = http.createServer(async (req, res) => {
             if (!line.trim()) return line;
             try {
                 const o = JSON.parse(line);
-                const mark = x => { if (x && x.id) Object.assign(x, jobs.liveMarks(me, getResult(x.id) || x)); };
-                for (const list of [o.results, o.final && o.final.results]) if (Array.isArray(list)) list.forEach(mark);
-                if (p === '/resolve') mark(o);
+                jobs.annotateResultLine(o, me, p === '/resolve');
                 return JSON.stringify(o);
             } catch (e) { return line; }
         };

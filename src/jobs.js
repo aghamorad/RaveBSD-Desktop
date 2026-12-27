@@ -105,16 +105,60 @@ export function decorateResult(r) {
 // shelf (for a visitor, their own), a download already running for it, and where today's template files it.
 export function liveMarks(me, r) {
     const kind = r.kind || (r._mode === 'audiobooks' ? 'audiobook' : 'ebook');
-    const t = templateFor(kind);
     const job = shelf.jobs.find(j => j.resultId === r.id && canSee(me, j));
+    return resultMarks(r, kind, onShelfFor(me, { ...r, kind }), job ? job.id : '');
+}
+function resultMarks(r, kind, onShelf, jobId) {
+    const t = templateFor(kind);
     return {
-        onShelf: onShelfFor(me, { ...r, kind }),
+        onShelf,
         // Relative to the shelf folder: the folder itself is the admin's business (their page adds it).
         fileAs: kind === 'audiobook' && /\{track\}/.test(t)
             ? singleFileAudiobook(t, bookOf(r)).replace(/\.[^.]*$/, '') + '/'
             : applyTemplate(t, bookOf(r), { tidy: settings.shelves.tidy }),
-        jobId: job ? job.id : '',
+        jobId,
     };
+}
+
+// One synchronous outgoing JSON line. Index only its requested keys, not every item or visitor.
+// Never retain a snapshot across stream events: owners, jobs and naming settings may have changed.
+export function annotateResultLine(line, me, resolve = false, lookup = getResult) {
+    const rows = [];
+    const add = x => { if (x && x.id) rows.push([x, lookup(x.id) || x]); };
+    for (const list of [line.results, line.final?.results]) if (Array.isArray(list)) list.forEach(add);
+    if (resolve) add(line);
+    if (rows.length < 2) {
+        if (rows.length) Object.assign(rows[0][0], liveMarks(me, rows[0][1]));
+        return;
+    }
+
+    const wantedJobs = new Set(rows.map(([,r]) => r.id)), jobIds = new Map();
+    for (const j of shelf.jobs) {
+        if (wantedJobs.has(j.resultId) && canSee(me, j)) {
+            jobIds.set(j.resultId, j.id); // first visible job wins (including failed jobs)
+            wantedJobs.delete(j.resultId);
+            if (!wantedJobs.size) break;
+        }
+    }
+    const records = rows.map(([target,r]) => {
+        const kind = r.kind || (r._mode === 'audiobooks' ? 'audiobook' : 'ebook');
+        return {target, r, kind, k:key(kind, r.title, r.author)};
+    });
+    let present = shelfKeys;
+    if (isVisitor(me)) {
+        present = new Set();
+        const wanted = new Set(records.map(x => x.k));
+        for (const i of shelf.items) {
+            if (i.removedAt || i.moved || !holds(i, me.vid)) continue;
+            const k = key(i.kind, i.title, i.author);
+            if (wanted.delete(k)) {
+                present.add(k);
+                if (!wanted.size) break;
+            }
+        }
+    }
+    for (const {target, r, kind, k} of records)
+        Object.assign(target, resultMarks(r, kind, present.has(k), jobIds.has(r.id) ? jobIds.get(r.id) : ''));
 }
 
 // ── Starting a download ──────────────────────────────────────────────────────
