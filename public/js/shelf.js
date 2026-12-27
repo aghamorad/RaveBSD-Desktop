@@ -26,13 +26,39 @@ export async function mount(el, { path }) {
     if (page !== pageGeneration) return;
     if (isAdmin() && app.settings.qbit.enabled) api('/api/qbit/test', { body: {} }).then(r => { if (page === pageGeneration) { qb = r; drawSide(); } }).catch(() => { if (page === pageGeneration) { qb = { ok: false }; drawSide(); } });
 }
-export function unmount() { ++pageGeneration; ++shelfGeneration; ++statsGeneration; data = null; for (const [t, fn] of onBus) bus.removeEventListener(t, fn); onBus = []; selecting = false; picked.clear(); closeMenu(); }
+export function unmount() {
+    ++pageGeneration; ++shelfGeneration; ++statsGeneration;
+    root?.removeEventListener('click', onClick);
+    root = null; data = null; qb = null;
+    for (const [t, fn] of onBus) bus.removeEventListener(t, fn);
+    onBus = []; selecting = false; picked.clear(); closeMenu();
+    for (const timer of refreshTimers) clearTimeout(timer);
+    refreshTimers.clear();
+}
+const refreshTimers = new Set();
+function refreshAfterSave(ms) {
+    const timer = setTimeout(() => { refreshTimers.delete(timer); load(); }, ms);
+    refreshTimers.add(timer);
+}
 export function relayout() { if (data) drawAll(); }
 
 // Admins delete anything; family users what they added; visitors let go of their own copy (shared books stay
 // for whoever else holds them).
 const visitor = () => app.session && app.session.role === 'visitor';
 const canDelete = r => isAdmin() || visitor() || !!(r.addedBy && r.addedBy.name && r.addedBy.name === app.session.username);
+// A dialog may outlive a shelf refresh or a page switch. Match the reviewed
+// snapshot against the current shelf once, never against a positional row.
+function stillReviewed(reviewed, page) {
+    if (page !== pageGeneration || !data) return false;
+    const live = new Map(data.items.map(x => [x.id, x]));
+    if (live.size !== data.items.length) return false;
+    return reviewed.every(i => {
+        const x = live.get(i.id);
+        return x && x.title === i.title && x.path === i.path && x.size === i.size
+            && x.kind === i.kind && x.addedAt === i.addedAt && x.moved === i.moved
+            && x.removedAt === i.removedAt && canDelete(x);
+    });
+}
 function frame(tab, inner) {
     const auto = app.settings.saving.auto && app.settings.saving.allow;
     return `<main class="page"><section class="shelf-top">
@@ -46,6 +72,7 @@ function frame(tab, inner) {
 }
 
 async function load() {
+    if (!root) return;
     const generation = ++shelfGeneration, page = pageGeneration;
     try {
         const next = await api('/api/shelf');
@@ -201,7 +228,6 @@ function itemRow(i) {
 }
 const agoShort = t => (Date.now() - t < 60e3 ? 'just now' : Math.round((Date.now() - t) / 60e3) + ' min ago');
 const failedRows = () => data.jobs.filter(j => j.state === 'failed').map(j => ({ ...j, failed: true }));
-const rows = () => failedRows().concat(data.items);
 function drawItems() {
     const el = $('#items'); if (!el || !data) return;
     const list = data.items, failed = failedRows();
@@ -219,39 +245,51 @@ function drawItems() {
 const onClick = e => click(e).catch(err => toast(err.message));
 async function click(e) {
     const t = e.target.closest('[data-act]'); if (!t || !root.contains(t)) return;
-    const id = t.dataset.id, item = data && data.items.find(i => i.id === id), job = data && data.jobs.find(j => j.id === id);
+    const id = t.dataset.id;
     if (t.dataset.act === 'reload') return load();
     if (!data && t.dataset.act !== 'period') return;
     switch (t.dataset.act) {
         case 'cancel': {
+            const job = data.jobs.find(j => j.id === id);
             if (job && !(await confirmBox('Cancel this download?', `“${job.title}” stops downloading and any partial file is removed.`, 'Cancel download', true, 'Keep downloading'))) return;
             await api('/api/jobs/' + id, { method: 'DELETE' }); return load();
         }
         case 'retry': try { await api(`/api/jobs/${id}/retry`, { method: 'POST' }); } catch (err) { toast(err.message); } return load();
-        case 'save': saveToDevice(id); setTimeout(load, 1500); return;
+        case 'save': saveToDevice(id); refreshAfterSave(1500); return;
         case 'select': selecting = !selecting; picked.clear(); return drawItems();
-        case 'pick': picked.has(id) ? picked.delete(id) : picked.add(id); return drawItems();
+        case 'pick': {
+            if (!selecting) return;
+            if (picked.has(id)) picked.delete(id); else picked.add(id);
+            t.setAttribute('aria-checked', String(picked.has(id)));
+            const bar = $('.selbar', root);
+            $('b', bar).textContent = picked.size + ' selected';
+            $('[data-act="bulk-save"]', bar).disabled = !picked.size || !app.settings.saving.allow;
+            $('[data-act="bulk-delete"]', bar).disabled = !picked.size;
+            return;
+        }
         case 'bulk-save': {
             const ids = [...picked];
             ids.forEach((x, k) => setTimeout(() => saveToDevice(x), k * 700));
             toast(`Saving ${plural(ids.length, 'book')} to this device`);
-            selecting = false; picked.clear(); drawItems(); setTimeout(load, ids.length * 700 + 1500);
+            selecting = false; picked.clear(); drawItems(); refreshAfterSave(ids.length * 700 + 1500);
             return;
         }
         case 'bulk-delete': {
+            const oldCount = picked.size;
             for (const i of data.items) if (picked.has(i.id) && !canDelete(i)) picked.delete(i.id);
+            if (picked.size !== oldCount) drawItems();
             if (!picked.size) { toast('Only the person who added these, or an admin, can delete them'); return; }
             const reviewed = data.items.filter(i => picked.has(i.id) && canDelete(i));
             const ids = reviewed.map(i => i.id), names = reviewed.map(i => i.title), page = pageGeneration;
             if (!ids.length) return;
             if (!(await confirmBox(`Delete ${plural(names.length, 'book')}?`, `The files are removed from the server: ${names.slice(0, 5).join(', ')}${names.length > 5 ? ' and ' + (names.length - 5) + ' more' : ''}. Copies already saved to devices stay.`))) return;
-            const still = page === pageGeneration && data && reviewed.every(i => data.items.some(x => x.id === i.id && x.title === i.title && x.path === i.path && x.size === i.size && canDelete(x)));
-            if (!still) { toast('The reviewed shelf changed. Select the books again.'); return; }
+            if (!stillReviewed(reviewed, page)) { toast('The reviewed shelf changed. Select the books again.'); return; }
             await api('/api/shelf/delete', { body: { ids } });
             selecting = false; picked.clear(); return load();
         }
         case 'menu': {
-            const r = item || job; if (!r) return;
+            const item = data.items.find(i => i.id === id), job = data.jobs.find(j => j.id === id);
+            const r = item || job, page = pageGeneration; if (!r) return;
             const items = [];
             if (job) {
                 if (job.pageUrl) items.push({ label: 'Open source page', run: () => window.open(job.pageUrl, '_blank', 'noopener,noreferrer') });
@@ -266,6 +304,7 @@ async function click(e) {
                 if (r.removedAt) items.push({ label: 'Remove from the list', danger: true, run: async () => { await api(`/api/shelf/${r.id}/forget`, { method: 'POST' }); load(); } });
                 else if (canDelete(r)) items.push({ label: visitor() ? 'Remove from my shelf' : 'Delete files', danger: true, run: async () => {
                     if (!(await confirmBox(visitor() ? `Remove “${r.title}”?` : `Delete “${r.title}”?`, visitor() ? 'It leaves your shelf here. Save it to your device first if you want to keep it.' : `This removes ${r.path} from the server. Copies already saved to devices stay.`, visitor() ? 'Remove' : 'Delete'))) return;
+                    if (!stillReviewed([r], page)) { toast('The reviewed shelf changed. Select the book again.'); return; }
                     await api('/api/shelf/delete', { body: { ids: [r.id] } }); load();
                 } });
             }
